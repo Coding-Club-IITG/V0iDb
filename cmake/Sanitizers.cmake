@@ -1,0 +1,26 @@
+set(VDB_SANITIZER "none" CACHE STRING "Sanitizer: none, address-undefined, or thread")
+set_property(CACHE VDB_SANITIZER PROPERTY STRINGS none address-undefined thread)
+add_library(vdb_sanitizers INTERFACE)
+
+if(VDB_SANITIZER STREQUAL "none")
+    return()
+endif()
+if(NOT VDB_SANITIZER MATCHES "^(address-undefined|thread)$")
+    message(FATAL_ERROR "Unknown VDB_SANITIZER: ${VDB_SANITIZER}")
+endif()
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    message(FATAL_ERROR "Sanitizer presets require Linux with GCC or Clang. Use WSL2 on Windows.")
+endif()
+
+if(VDB_SANITIZER STREQUAL "address-undefined")
+    set(sanitizer_flag -fsanitize=address,undefined)
+else()
+    set(sanitizer_flag -fsanitize=thread)
+endif()
+
+target_compile_options(vdb_sanitizers INTERFACE
+    ${sanitizer_flag} -fno-omit-frame-pointer -fno-sanitize-recover=all)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(vdb_sanitizers INTERFACE -Wno-error=maybe-uninitialized)
+endif()
+target_link_options(vdb_sanitizers INTERFACE ${sanitizer_flag})

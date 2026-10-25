@@ -1,0 +1,69 @@
+name: CI
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            preset: debug
+          - os: ubuntu-24.04
+            preset: tsan
+          - os: ubuntu-24.04
+            preset: release
+          - os: ubuntu-24.04
+            preset: linux-clang
+          - os: windows-2022
+            preset: windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Nix
+        if: runner.os == 'Linux'
+        uses: cachix/install-nix-action@v31
+        with:
+          nix_path: nixpkgs=channel:nixos-unstable
+      - name: Verify committed foundation oracle
+        run: python python/gen_fixtures.py --check
+      - name: Configure Windows
+        if: runner.os == 'Windows'
+        run: cmake --preset ${{ matrix.preset }}
+      - name: Build Windows
+        if: runner.os == 'Windows'
+        run: cmake --build --preset ${{ matrix.preset }} --parallel
+      - name: Test Windows
+        if: runner.os == 'Windows'
+        run: ctest --preset ${{ matrix.preset }}
+      - name: Configure Linux
+        if: runner.os == 'Linux'
+        run: nix-shell --run 'cmake --preset ${{ matrix.preset }}'
+      - name: Check formatting
+        if: matrix.preset == 'release'
+        run: nix-shell --run 'cmake --build --preset release --target format-check'
+      - name: Build Linux
+        if: runner.os == 'Linux'
+        run: nix-shell --run 'cmake --build --preset ${{ matrix.preset }} --parallel 2'
+      - name: Test Linux
+        if: runner.os == 'Linux'
+        run: nix-shell --run 'ctest --preset ${{ matrix.preset }}'
+      - name: Static analysis
+        if: matrix.preset == 'release'
+        run: nix-shell --run 'cmake --build --preset release --target tidy'
+      - name: Run result-ordering benchmark
+        if: matrix.preset == 'release'
+        run: nix-shell --run './build/release/bench/vdb_result_order_benchmark --benchmark_min_time=0.1s --benchmark_repetitions=5 --benchmark_out=build/release/result-order.json --benchmark_out_format=json'
+      - name: Upload benchmark results
+        if: matrix.preset == 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-order-benchmark
+          path: build/release/result-order.json

@@ -1,0 +1,54 @@
+cmake_minimum_required(VERSION 3.21)
+project(vdb VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 13)
+    message(FATAL_ERROR "GCC 13 or newer is required")
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 17)
+    message(FATAL_ERROR "Clang 17 or newer is required")
+endif()
+
+add_library(vdb_contracts INTERFACE)
+add_library(vdb::contracts ALIAS vdb_contracts)
+target_include_directories(vdb_contracts INTERFACE "${PROJECT_SOURCE_DIR}/include")
+target_compile_features(vdb_contracts INTERFACE cxx_std_20)
+
+add_library(vdb_build_options INTERFACE)
+if(MSVC)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND MSVC_VERSION LESS 1930)
+        message(FATAL_ERROR "MSVC 2022 or newer is required")
+    endif()
+    target_compile_options(vdb_build_options INTERFACE /W4 /WX /permissive- /fp:precise)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        target_compile_options(vdb_build_options INTERFACE /clang:-ffp-contract=off)
+    endif()
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(vdb_build_options INTERFACE
+        -Wall -Wextra -Wpedantic -Werror -fno-fast-math -ffp-contract=off)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+        target_compile_options(vdb_build_options INTERFACE -march=x86-64-v2)
+    endif()
+endif()
+
+include(cmake/Sanitizers.cmake)
+
+add_library(vdb_api STATIC src/api/config.cpp)
+add_library(vdb::api ALIAS vdb_api)
+target_link_libraries(vdb_api PUBLIC vdb_contracts vdb_sanitizers PRIVATE vdb_build_options)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()
+
+option(VDB_BUILD_BENCHMARKS "Build Google Benchmark executables" OFF)
+if(VDB_BUILD_BENCHMARKS)
+    if(NOT CMAKE_BUILD_TYPE STREQUAL "Release" OR NOT VDB_SANITIZER STREQUAL "none")
+        message(FATAL_ERROR "Benchmarks require a Release build with VDB_SANITIZER=none")
+    endif()
+    add_subdirectory(bench)
+endif()
+
+include(cmake/DevTools.cmake)
