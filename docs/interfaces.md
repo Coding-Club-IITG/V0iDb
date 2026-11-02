@@ -6,8 +6,9 @@ caller-owned buffers.
 
 ## Vector layout and distances
 
-`VecId` is a caller-supplied 64-bit ID. `RowId` is a dense, segment-local 64-bit
-row. Posting lists store rows, which `VectorStore::id` resolves to external IDs.
+`VecId` is a caller-supplied 64-bit ID. `RowId` is a dense, segment-local 32-bit
+row. Segments with 2^32 or more rows are rejected. Posting lists store rows,
+which `VectorStore::id` resolves to external IDs.
 Posting and node IDs are 32-bit; `invalid_posting` reserves the maximum posting ID.
 
 API vectors contain exactly `dimension` unpadded `uint8_t` values. Internal rows
@@ -90,6 +91,11 @@ files. Sparse and dense encodings store metadata separately from vectors.
 
 Growing a mapped file invalidates existing spans; shrinking is unsupported.
 Durability requires an explicit flush. Destruction releases resources.
+Segment reads use `MappedFile::open_readonly`. Segment writes use sequential
+`WritableFile::create_new`, `append`, `sync`, and `close`, rather than writable
+mappings. LSM owns directory flushing and atomic replacement.
+Posting overlap uses equal-length parallel `overlap_rows` and
+`overlap_distances` spans, allowing scans to read rows without distances.
 `Arena` is a bump allocator whose `reset()` invalidates every allocation.
 
 Mutable insertion runs after LSM appends to the WAL. Batch insertion routes
@@ -103,8 +109,11 @@ the global manifest.
 
 ## Routing and top-k
 
-Hierarchy nodes index centroid and child arrays. Routing overlap allows multiple
-parents; internal nodes use `invalid_posting` in `leaf_postings`.
+`HierarchyView` borrows an array of levels, each containing centroids and separate
+owned-child and overlap-child CSRs. Level 0 reuses the posting centroids, and its
+node IDs are posting IDs. Upper-level child IDs index the preceding level.
+Routing overlap allows multiple parents. There is no `leaf_postings` array or
+explicit `root` field.
 
 `routing::descend` is read-only and allocation-free on valid input. It requires a
 padded query, a positive beam, output capacity of at least `beam`, and 64-byte-aligned

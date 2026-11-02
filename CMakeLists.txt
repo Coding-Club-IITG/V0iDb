@@ -40,6 +40,8 @@ add_library(vdb_api STATIC src/api/config.cpp)
 add_library(vdb::api ALIAS vdb_api)
 target_link_libraries(vdb_api PUBLIC vdb_contracts vdb_sanitizers PRIVATE vdb_build_options)
 
+add_subdirectory(src/internals)
+
 include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(tests)
