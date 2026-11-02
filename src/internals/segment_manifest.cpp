@@ -398,7 +398,7 @@ StatusOr<std::string> encode_manifest(const SegmentManifest& m) {
 }
 
 StatusOr<SegmentManifest> decode_manifest(std::string_view json) {
-    if (json.size() > 1024 * 1024) {
+    if (json.size() > std::size_t{1024} * 1024) {
         return Status{StatusCode::corrupt_data, "manifest exceeds size limit"};
     }
     try {

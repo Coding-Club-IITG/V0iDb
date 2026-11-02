@@ -12,14 +12,14 @@ namespace {
 class SegmentIOValidationTest : public testing::Test {
   protected:
     // Four scalar vectors, padded to 32, split between two nonempty postings.
-    std::vector<std::uint8_t> vectors = std::vector<std::uint8_t>(4 * 32, 0);
+    std::vector<std::uint8_t> vectors = std::vector<std::uint8_t>(std::size_t{4} * 32, 0);
     std::vector<VecId> ids{100, 200, 300, 400};
     std::vector<std::uint64_t> owned_offsets{0, 2, 4};
     std::vector<RowId> owned{0, 1, 2, 3};
     std::vector<std::uint64_t> overlap_offsets{0, 1, 2};
     std::vector<RowId> overlap{2, 1};
     std::vector<float> distances{2.25F, 2.25F};
-    std::vector<float> centroids = std::vector<float>(2 * 32, 0);
+    std::vector<float> centroids = std::vector<float>(std::size_t{2} * 32, 0);
     std::vector<float> radii{0.5F, 0.5F};
 
     void SetUp() override {

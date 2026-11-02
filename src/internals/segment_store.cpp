@@ -18,8 +18,8 @@ Status corrupt(const char* message) {
 template <typename T> StatusOr<std::span<const T>> mapped_span(Blob bytes) {
     // Platform mappings must support typed access to their implicit-lifetime
     // scalar storage. No arrays are decoded/copied at open.
-    if (std::endian::native != std::endian::little || !std::numeric_limits<float>::is_iec559 ||
-        sizeof(float) != 4) {
+    if constexpr (std::endian::native != std::endian::little ||
+                  !std::numeric_limits<float>::is_iec559 || sizeof(float) != 4) {
         return Status{StatusCode::unimplemented,
                       "zero-copy segment reads require little-endian IEEE-754"};
     }
@@ -244,7 +244,7 @@ Status write_segment(const std::filesystem::path& directory, const SegmentWriteI
         if (mapped.value()->bytes().size() != written.value().size) {
             return corrupt("written file size mismatch");
         }
-        const auto verified = verify_file_crc(*mapped.value(), written.value().crc32c);
+        auto verified = verify_file_crc(*mapped.value(), written.value().crc32c);
         if (!verified.ok()) {
             return verified;
         }

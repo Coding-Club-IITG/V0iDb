@@ -111,7 +111,8 @@ TEST_F(SegmentFileTest, RejectsEveryTruncatedHeader) {
     const auto original = mapping.data;
     for (std::size_t size = 0; size < 64; ++size) {
         SCOPED_TRACE(size);
-        mapping.data.assign(original.begin(), original.begin() + size);
+        mapping.data = original;
+        mapping.data.resize(size);
         auto result = read_binary_file(mapping, FileKind::vectors);
         ASSERT_FALSE(result.ok());
         EXPECT_EQ(result.status().code(), StatusCode::corrupt_data);
@@ -215,6 +216,8 @@ TEST(SegmentFileWriterTest, PreservesOriginalErrorWhenCloseAlsoFails) {
 
 TEST(SegmentFileWriterTest, RejectsUnknownKindBeforeAppending) {
     MemoryWriter writer;
+    // Deliberately exercise rejection of an invalid file kind.
+    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
     auto result = write_binary_file(writer, {static_cast<FileKind>(0), 0, 0}, {});
     ASSERT_FALSE(result.ok());
     EXPECT_EQ(result.status().code(), StatusCode::invalid_argument);

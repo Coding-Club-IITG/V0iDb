@@ -50,8 +50,14 @@ class Buffer {
     }
 };
 
-Status validate_children(CsrView<NodeId> csr, std::size_t parents, std::size_t children,
-                         bool owned) {
+struct CsrBounds {
+    std::uint64_t lists;
+    std::uint64_t entries;
+};
+
+Status validate_children(CsrView<NodeId> csr, CsrBounds bounds, bool owned) {
+    const auto parents = bounds.lists;
+    const auto children = bounds.entries;
     if (csr.offsets.size() != parents + 1 || csr.offsets.front() != 0 ||
         csr.offsets.back() != csr.entries.size()) {
         return bad("invalid hierarchy CSR shape");
@@ -82,8 +88,9 @@ Status validate_children(CsrView<NodeId> csr, std::size_t parents, std::size_t c
     return {};
 }
 
-Status check_encoded_offsets(Blob offsets, std::uint64_t count, std::uint64_t entries,
-                             bool nonempty) {
+Status check_encoded_offsets(Blob offsets, CsrBounds bounds, bool nonempty) {
+    const auto count = bounds.lists;
+    const auto entries = bounds.entries;
     if (count >= std::numeric_limits<std::size_t>::max() / 8 || offsets.size() != (count + 1) * 8) {
         return corrupt("invalid auxiliary CSR size");
     }
@@ -149,11 +156,12 @@ StatusOr<EncodedCoreFile> encode_hierarchy(routing::HierarchyView hierarchy, Cen
                 return bad("upper centroids must be finite with zero padding");
             }
         }
-        auto status = validate_children(level.owned_children, nodes, children, true);
+        const CsrBounds child_bounds{.lists = nodes, .entries = children};
+        auto status = validate_children(level.owned_children, child_bounds, true);
         if (!status.ok()) {
             return status;
         }
-        status = validate_children(level.overlap_children, nodes, children, false);
+        status = validate_children(level.overlap_children, child_bounds, false);
         if (!status.ok()) {
             return status;
         }
@@ -208,8 +216,13 @@ read_hierarchy_sections(BinaryFileView file, const CoreShape& shape,
         if (r[0] != counts[i] || r[0] == 0 || r[0] > counts[i - 1] || r[1] != counts[i - 1]) {
             return corrupt("invalid hierarchy level shape");
         }
-        const auto take = [&](std::uint64_t offset, std::uint64_t count,
-                              std::uint64_t width) -> StatusOr<Blob> {
+        struct Section {
+            std::uint64_t offset;
+            std::uint64_t count;
+            std::uint64_t width;
+        };
+        const auto take = [&](Section section) -> StatusOr<Blob> {
+            const auto [offset, count, width] = section;
             if (cursor > std::numeric_limits<std::size_t>::max() - 63 ||
                 count > std::numeric_limits<std::size_t>::max() / width) {
                 return corrupt("hierarchy section overflow");
@@ -223,31 +236,34 @@ read_hierarchy_sections(BinaryFileView file, const CoreShape& shape,
             cursor = aligned + size;
             return file.payload.subspan(aligned, size);
         };
-        auto centroids = take(r[3], r[0], std::uint64_t{shape.padded_dimension} * 4);
+        auto centroids = take(
+            {.offset = r[3], .count = r[0], .width = std::uint64_t{shape.padded_dimension} * 4});
         if (!centroids.ok()) {
             return centroids.status();
         }
-        auto owned_offsets = take(r[4], r[0] + 1, 8);
+        auto owned_offsets = take({.offset = r[4], .count = r[0] + 1, .width = 8});
         if (!owned_offsets.ok()) {
             return owned_offsets.status();
         }
-        auto owned = take(r[5], r[1], 4);
+        auto owned = take({.offset = r[5], .count = r[1], .width = 4});
         if (!owned.ok()) {
             return owned.status();
         }
-        auto overlap_offsets = take(r[6], r[0] + 1, 8);
+        auto overlap_offsets = take({.offset = r[6], .count = r[0] + 1, .width = 8});
         if (!overlap_offsets.ok()) {
             return overlap_offsets.status();
         }
-        auto overlap = take(r[7], r[2], 4);
+        auto overlap = take({.offset = r[7], .count = r[2], .width = 4});
         if (!overlap.ok()) {
             return overlap.status();
         }
-        auto status = check_encoded_offsets(owned_offsets.value(), r[0], r[1], true);
+        auto status =
+            check_encoded_offsets(owned_offsets.value(), {.lists = r[0], .entries = r[1]}, true);
         if (!status.ok()) {
             return status;
         }
-        status = check_encoded_offsets(overlap_offsets.value(), r[0], r[2], false);
+        status =
+            check_encoded_offsets(overlap_offsets.value(), {.lists = r[0], .entries = r[2]}, false);
         if (!status.ok()) {
             return status;
         }
@@ -326,7 +342,8 @@ Status validate_metadata_sections(MetadataEncoding mode, std::uint64_t rows,
         return corrupt("invalid metadata density or encoding");
     }
     const bool dense = mode == MetadataEncoding::dense;
-    auto status = check_encoded_offsets(offsets, dense ? rows : populated, bytes.size(), !dense);
+    auto status = check_encoded_offsets(
+        offsets, {.lists = dense ? rows : populated, .entries = bytes.size()}, !dense);
     if (!status.ok()) {
         return status;
     }

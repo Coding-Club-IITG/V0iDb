@@ -9,6 +9,8 @@ namespace vdb {
 FixedArena::FixedArena(std::size_t capacity)
     : storage_(std::make_unique<std::byte[]>(capacity)), capacity_(capacity) {}
 
+// The parameter order is fixed by the existing public Arena override.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 StatusOr<std::span<std::byte>> FixedArena::allocate(std::size_t bytes, std::size_t alignment) {
 
     if (alignment == 0 || (alignment & (alignment - 1)) != 0) {

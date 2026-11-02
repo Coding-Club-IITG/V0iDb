@@ -38,7 +38,7 @@ class TestWriter final : public WritableFile {
   public:
     TestWriter(MemoryDisk& disk, std::string path) : disk_(disk), path_(std::move(path)) {}
     Status append(Blob bytes) override {
-        const auto status = event("append");
+        auto status = event("append");
         if (!status.ok()) {
             return status;
         }
