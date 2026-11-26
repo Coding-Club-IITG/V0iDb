@@ -19,7 +19,7 @@ Status make_win32_error(const std::string& prefix, DWORD error_code = ::GetLastE
 }
 } // namespace
 
-StatusOr<PlatformMapHandle> map_readonly(const std::filesystem::path& path) noexcept {
+StatusOr<PlatformMapHandle> map_readonly(const std::filesystem::path& path) {
     HANDLE hFile = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 
@@ -65,8 +65,7 @@ void unmap(PlatformMapHandle& handle) noexcept {
     }
 }
 
-Status advise(const PlatformMapHandle& handle, size_t offset, size_t length,
-              PageAdvice advice) noexcept {
+Status advise(const PlatformMapHandle& handle, size_t offset, size_t length, PageAdvice advice) {
     if (!handle.data)
         return {StatusCode::invalid_argument, "Cannot advise null mapping"};
 
@@ -89,12 +88,18 @@ Status advise(const PlatformMapHandle& handle, size_t offset, size_t length,
 }
 
 WritableFile::~WritableFile() noexcept {
-    static_cast<void>(close());
+    if (is_open()) {
+        ::CloseHandle(reinterpret_cast<HANDLE>(handle_));
+        handle_ = -1;
+    }
 }
 
 WritableFile& WritableFile::operator=(WritableFile&& other) noexcept {
     if (this != &other) {
-        static_cast<void>(close());
+        if (is_open()) {
+            ::CloseHandle(reinterpret_cast<HANDLE>(handle_));
+            handle_ = -1;
+        }
         handle_ = other.handle_;
         write_offset_ = other.write_offset_;
         other.handle_ = -1;
@@ -103,7 +108,7 @@ WritableFile& WritableFile::operator=(WritableFile&& other) noexcept {
     return *this;
 }
 
-StatusOr<WritableFile> WritableFile::create_exclusive(const std::filesystem::path& path) noexcept {
+StatusOr<WritableFile> WritableFile::create_exclusive(const std::filesystem::path& path) {
     HANDLE hFile = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                                  FILE_ATTRIBUTE_NORMAL, nullptr);
 
@@ -115,7 +120,7 @@ StatusOr<WritableFile> WritableFile::create_exclusive(const std::filesystem::pat
     return file;
 }
 
-Status WritableFile::write_at(uint64_t offset, std::span<const uint8_t> data) noexcept {
+Status WritableFile::write_at(uint64_t offset, std::span<const uint8_t> data) {
     if (!is_open())
         return {StatusCode::failed_precondition, "File is not open"};
 
@@ -141,7 +146,7 @@ Status WritableFile::write_at(uint64_t offset, std::span<const uint8_t> data) no
     return {};
 }
 
-Status WritableFile::append(std::span<const uint8_t> data) noexcept {
+Status WritableFile::append(std::span<const uint8_t> data) {
     Status status = write_at(write_offset_, data);
     if (status.ok()) {
         write_offset_ += data.size();
@@ -149,7 +154,7 @@ Status WritableFile::append(std::span<const uint8_t> data) noexcept {
     return status;
 }
 
-Status WritableFile::preallocate(uint64_t total_bytes) noexcept {
+Status WritableFile::preallocate(uint64_t total_bytes) {
     if (!is_open())
         return {StatusCode::failed_precondition, "File is not open"};
 
@@ -162,7 +167,7 @@ Status WritableFile::preallocate(uint64_t total_bytes) noexcept {
     return {};
 }
 
-Status WritableFile::flush() noexcept {
+Status WritableFile::flush() {
     if (!is_open())
         return {StatusCode::failed_precondition, "File is not open"};
     if (!::FlushFileBuffers(reinterpret_cast<HANDLE>(handle_))) {
@@ -171,7 +176,7 @@ Status WritableFile::flush() noexcept {
     return {};
 }
 
-Status WritableFile::close() noexcept {
+Status WritableFile::close() {
     if (is_open()) {
         if (!::CloseHandle(reinterpret_cast<HANDLE>(handle_))) {
             handle_ = -1;

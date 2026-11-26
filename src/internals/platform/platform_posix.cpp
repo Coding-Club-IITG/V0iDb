@@ -18,7 +18,7 @@ Status make_io_error(const std::string& prefix) {
 }
 } // namespace
 
-StatusOr<PlatformMapHandle> map_readonly(const std::filesystem::path& path) noexcept {
+StatusOr<PlatformMapHandle> map_readonly(const std::filesystem::path& path) {
     int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         return make_io_error("Failed to open file for mapping");
@@ -54,8 +54,8 @@ void unmap(PlatformMapHandle& handle) noexcept {
     }
 }
 
-Status advise(const PlatformMapHandle& handle, size_t offset, size_t length,
-              PageAdvice advice) noexcept {
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+Status advise(const PlatformMapHandle& handle, size_t offset, size_t length, PageAdvice advice) {
     if (!handle.data)
         return {StatusCode::invalid_argument, "Cannot advise null mapping"};
 
@@ -83,7 +83,10 @@ Status advise(const PlatformMapHandle& handle, size_t offset, size_t length,
 }
 
 WritableFile::~WritableFile() noexcept {
-    static_cast<void>(close());
+    if (is_open()) {
+        ::close(static_cast<int>(handle_));
+        handle_ = -1;
+    }
 }
 
 WritableFile::WritableFile(WritableFile&& other) noexcept
@@ -94,7 +97,10 @@ WritableFile::WritableFile(WritableFile&& other) noexcept
 
 WritableFile& WritableFile::operator=(WritableFile&& other) noexcept {
     if (this != &other) {
-        static_cast<void>(close());
+        if (is_open()) {
+            ::close(static_cast<int>(handle_));
+            handle_ = -1;
+        }
         handle_ = other.handle_;
         write_offset_ = other.write_offset_;
         other.handle_ = -1;
@@ -102,8 +108,7 @@ WritableFile& WritableFile::operator=(WritableFile&& other) noexcept {
     }
     return *this;
 }
-
-StatusOr<WritableFile> WritableFile::create_exclusive(const std::filesystem::path& path) noexcept {
+StatusOr<WritableFile> WritableFile::create_exclusive(const std::filesystem::path& path) {
     int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
     if (fd < 0) {
         return make_io_error("Failed to create exclusive file " + path.string());
@@ -113,7 +118,7 @@ StatusOr<WritableFile> WritableFile::create_exclusive(const std::filesystem::pat
     return file;
 }
 
-Status WritableFile::write_at(uint64_t offset, std::span<const uint8_t> data) noexcept {
+Status WritableFile::write_at(uint64_t offset, std::span<const uint8_t> data) {
     if (!is_open())
         return {StatusCode::failed_precondition, "File is not open"};
 
@@ -135,7 +140,7 @@ Status WritableFile::write_at(uint64_t offset, std::span<const uint8_t> data) no
     return {};
 }
 
-Status WritableFile::append(std::span<const uint8_t> data) noexcept {
+Status WritableFile::append(std::span<const uint8_t> data) {
     Status status = write_at(write_offset_, data);
     if (status.ok()) {
         write_offset_ += data.size();
@@ -143,7 +148,7 @@ Status WritableFile::append(std::span<const uint8_t> data) noexcept {
     return status;
 }
 
-Status WritableFile::preallocate(uint64_t total_bytes) noexcept {
+Status WritableFile::preallocate(uint64_t total_bytes) {
     if (!is_open())
         return {StatusCode::failed_precondition, "File is not open"};
     if (::posix_fallocate(static_cast<int>(handle_), 0, static_cast<off_t>(total_bytes)) != 0) {
@@ -152,7 +157,7 @@ Status WritableFile::preallocate(uint64_t total_bytes) noexcept {
     return {};
 }
 
-Status WritableFile::flush() noexcept {
+Status WritableFile::flush() {
     if (!is_open())
         return {StatusCode::failed_precondition, "File is not open"};
     if (::fsync(static_cast<int>(handle_)) < 0) {
@@ -161,7 +166,7 @@ Status WritableFile::flush() noexcept {
     return {};
 }
 
-Status WritableFile::close() noexcept {
+Status WritableFile::close() {
     if (is_open()) {
         if (::close(static_cast<int>(handle_)) < 0) {
             handle_ = -1;
@@ -176,7 +181,7 @@ bool WritableFile::is_open() const noexcept {
     return handle_ != -1;
 }
 
-Status sync_directory(const std::filesystem::path& dir_path) noexcept {
+Status sync_directory(const std::filesystem::path& dir_path) {
     int fd = ::open(dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0)
         return make_io_error("Failed to open directory for sync");
@@ -196,7 +201,7 @@ std::filesystem::path staging_path_for(const std::filesystem::path& target) {
     return target.parent_path() / tmp_name;
 }
 
-Status cleanup_orphaned_tmp_files(const std::filesystem::path& dir_path) noexcept {
+Status cleanup_orphaned_tmp_files(const std::filesystem::path& dir_path) {
     std::error_code ec;
     for (const auto& entry : std::filesystem::directory_iterator(dir_path, ec)) {
         if (entry.is_regular_file()) {
@@ -212,7 +217,7 @@ Status cleanup_orphaned_tmp_files(const std::filesystem::path& dir_path) noexcep
 }
 
 Status atomic_replace(const std::filesystem::path& src_tmp,
-                      const std::filesystem::path& dst_target) noexcept {
+                      const std::filesystem::path& dst_target) {
     if (::rename(src_tmp.c_str(), dst_target.c_str()) < 0) {
         return make_io_error("Failed to atomic_replace via rename");
     }
