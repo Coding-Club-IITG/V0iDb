@@ -75,7 +75,7 @@ Status advise(const PlatformMapHandle& handle, size_t offset, size_t length, Pag
 }
 
 WritableFile::~WritableFile() noexcept {
-    close();
+    static_cast<void>(close());
 }
 
 WritableFile::WritableFile(WritableFile&& other) noexcept 
@@ -86,7 +86,7 @@ WritableFile::WritableFile(WritableFile&& other) noexcept
 
 WritableFile& WritableFile::operator=(WritableFile&& other) noexcept {
     if (this != &other) {
-        close();
+        static_cast<void>(close());
         handle_ = other.handle_;
         write_offset_ = other.write_offset_;
         other.handle_ = -1;
