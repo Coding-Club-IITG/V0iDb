@@ -192,7 +192,7 @@ bool WritableFile::is_open() const noexcept {
     return handle_ != -1;
 }
 
-Status sync_directory(const std::filesystem::path& dir_path) noexcept {
+Status sync_directory(const std::filesystem::path& dir_path) {
     HANDLE hDir = ::CreateFileW(dir_path.c_str(), GENERIC_READ,
                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                 OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
@@ -217,7 +217,7 @@ std::filesystem::path staging_path_for(const std::filesystem::path& target) {
     return target.parent_path() / tmp_name;
 }
 
-Status cleanup_orphaned_tmp_files(const std::filesystem::path& dir_path) noexcept {
+Status cleanup_orphaned_tmp_files(const std::filesystem::path& dir_path) {
     std::error_code ec;
     for (const auto& entry : std::filesystem::directory_iterator(dir_path, ec)) {
         if (entry.is_regular_file()) {
@@ -233,7 +233,7 @@ Status cleanup_orphaned_tmp_files(const std::filesystem::path& dir_path) noexcep
 }
 
 Status atomic_replace(const std::filesystem::path& src_tmp,
-                      const std::filesystem::path& dst_target) noexcept {
+                      const std::filesystem::path& dst_target) {
     int max_retries = 5;
     int backoff_ms = 10;
 
