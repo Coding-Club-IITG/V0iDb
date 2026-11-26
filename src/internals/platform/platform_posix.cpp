@@ -1,14 +1,14 @@
 #ifndef _WIN32
 
 #include "platform.h"
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <unistd.h>
 #include <system_error>
-#include <atomic>
+#include <unistd.h>
 
 namespace vdb::internals::platform {
 
@@ -16,7 +16,7 @@ namespace {
 Status make_io_error(const std::string& prefix) {
     return {StatusCode::io_error, prefix + ": " + std::strerror(errno)};
 }
-}
+} // namespace
 
 StatusOr<PlatformMapHandle> map_readonly(const std::filesystem::path& path) noexcept {
     int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -42,10 +42,8 @@ StatusOr<PlatformMapHandle> map_readonly(const std::filesystem::path& path) noex
         return make_io_error("mmap failed");
     }
 
-    return PlatformMapHandle{
-        .data = static_cast<const uint8_t*>(mapped),
-        .size = static_cast<size_t>(st.st_size)
-    };
+    return PlatformMapHandle{.data = static_cast<const uint8_t*>(mapped),
+                             .size = static_cast<size_t>(st.st_size)};
 }
 
 void unmap(PlatformMapHandle& handle) noexcept {
@@ -56,15 +54,25 @@ void unmap(PlatformMapHandle& handle) noexcept {
     }
 }
 
-Status advise(const PlatformMapHandle& handle, size_t offset, size_t length, PageAdvice advice) noexcept {
-    if (!handle.data) return {StatusCode::invalid_argument, "Cannot advise null mapping"};
-    
+Status advise(const PlatformMapHandle& handle, size_t offset, size_t length,
+              PageAdvice advice) noexcept {
+    if (!handle.data)
+        return {StatusCode::invalid_argument, "Cannot advise null mapping"};
+
     int advice_flag = POSIX_MADV_NORMAL;
     switch (advice) {
-        case PageAdvice::Sequential: advice_flag = POSIX_MADV_SEQUENTIAL; break;
-        case PageAdvice::Random:     advice_flag = POSIX_MADV_RANDOM; break;
-        case PageAdvice::WillNeed:   advice_flag = POSIX_MADV_WILLNEED; break;
-        default:                     advice_flag = POSIX_MADV_NORMAL; break;
+    case PageAdvice::Sequential:
+        advice_flag = POSIX_MADV_SEQUENTIAL;
+        break;
+    case PageAdvice::Random:
+        advice_flag = POSIX_MADV_RANDOM;
+        break;
+    case PageAdvice::WillNeed:
+        advice_flag = POSIX_MADV_WILLNEED;
+        break;
+    default:
+        advice_flag = POSIX_MADV_NORMAL;
+        break;
     }
 
     void* addr = const_cast<void*>(static_cast<const void*>(handle.data + offset));
@@ -78,7 +86,7 @@ WritableFile::~WritableFile() noexcept {
     static_cast<void>(close());
 }
 
-WritableFile::WritableFile(WritableFile&& other) noexcept 
+WritableFile::WritableFile(WritableFile&& other) noexcept
     : handle_(other.handle_), write_offset_(other.write_offset_) {
     other.handle_ = -1;
     other.write_offset_ = 0;
@@ -106,8 +114,9 @@ StatusOr<WritableFile> WritableFile::create_exclusive(const std::filesystem::pat
 }
 
 Status WritableFile::write_at(uint64_t offset, std::span<const uint8_t> data) noexcept {
-    if (!is_open()) return {StatusCode::failed_precondition, "File is not open"};
-    
+    if (!is_open())
+        return {StatusCode::failed_precondition, "File is not open"};
+
     size_t remaining = data.size();
     const uint8_t* ptr = data.data();
     off_t current_offset = static_cast<off_t>(offset);
@@ -115,7 +124,8 @@ Status WritableFile::write_at(uint64_t offset, std::span<const uint8_t> data) no
     while (remaining > 0) {
         ssize_t written = ::pwrite(static_cast<int>(handle_), ptr, remaining, current_offset);
         if (written < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR)
+                continue;
             return make_io_error("pwrite failed");
         }
         remaining -= written;
@@ -134,7 +144,8 @@ Status WritableFile::append(std::span<const uint8_t> data) noexcept {
 }
 
 Status WritableFile::preallocate(uint64_t total_bytes) noexcept {
-    if (!is_open()) return {StatusCode::failed_precondition, "File is not open"};
+    if (!is_open())
+        return {StatusCode::failed_precondition, "File is not open"};
     if (::posix_fallocate(static_cast<int>(handle_), 0, static_cast<off_t>(total_bytes)) != 0) {
         return make_io_error("posix_fallocate failed");
     }
@@ -142,7 +153,8 @@ Status WritableFile::preallocate(uint64_t total_bytes) noexcept {
 }
 
 Status WritableFile::flush() noexcept {
-    if (!is_open()) return {StatusCode::failed_precondition, "File is not open"};
+    if (!is_open())
+        return {StatusCode::failed_precondition, "File is not open"};
     if (::fsync(static_cast<int>(handle_)) < 0) {
         return make_io_error("fsync failed");
     }
@@ -166,8 +178,9 @@ bool WritableFile::is_open() const noexcept {
 
 Status sync_directory(const std::filesystem::path& dir_path) noexcept {
     int fd = ::open(dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return make_io_error("Failed to open directory for sync");
-    
+    if (fd < 0)
+        return make_io_error("Failed to open directory for sync");
+
     Status status;
     if (::fsync(fd) < 0) {
         status = make_io_error("Failed to sync directory");
@@ -178,8 +191,7 @@ Status sync_directory(const std::filesystem::path& dir_path) noexcept {
 
 std::filesystem::path staging_path_for(const std::filesystem::path& target) {
     static std::atomic<uint64_t> counter{0};
-    std::string tmp_name = target.filename().string() + ".tmp." + 
-                           std::to_string(::getpid()) + "." + 
+    std::string tmp_name = target.filename().string() + ".tmp." + std::to_string(::getpid()) + "." +
                            std::to_string(counter.fetch_add(1, std::memory_order_relaxed));
     return target.parent_path() / tmp_name;
 }
@@ -194,17 +206,19 @@ Status cleanup_orphaned_tmp_files(const std::filesystem::path& dir_path) noexcep
             }
         }
     }
-    if (ec) return {StatusCode::internal, "Error cleaning up temp files: " + ec.message()};
+    if (ec)
+        return {StatusCode::internal, "Error cleaning up temp files: " + ec.message()};
     return {};
 }
 
-Status atomic_replace(const std::filesystem::path& src_tmp, const std::filesystem::path& dst_target) noexcept {
+Status atomic_replace(const std::filesystem::path& src_tmp,
+                      const std::filesystem::path& dst_target) noexcept {
     if (::rename(src_tmp.c_str(), dst_target.c_str()) < 0) {
         return make_io_error("Failed to atomic_replace via rename");
     }
     return {};
 }
 
-}
+} // namespace vdb::internals::platform
 
 #endif

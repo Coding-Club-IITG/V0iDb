@@ -1,12 +1,14 @@
 #ifdef _WIN32
 
 #include "platform.h"
-#include <windows.h>
+#include <algorithm>
+#define NOMINMAX
 #include <atomic>
 #include <chrono>
 #include <string>
 #include <system_error>
 #include <thread>
+#include <windows.h>
 
 namespace vdb::internals::platform {
 
@@ -15,14 +17,12 @@ Status make_win32_error(const std::string& prefix, DWORD error_code = ::GetLastE
     std::system_error sys_err(error_code, std::system_category());
     return {StatusCode::io_error, prefix + ": " + sys_err.what()};
 }
-}
+} // namespace
 
 StatusOr<PlatformMapHandle> map_readonly(const std::filesystem::path& path) noexcept {
-    HANDLE hFile = ::CreateFileW(
-        path.c_str(), GENERIC_READ, 
-        FILE_SHARE_READ | FILE_SHARE_DELETE, 
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        
+    HANDLE hFile = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+
     if (hFile == INVALID_HANDLE_VALUE) {
         return make_win32_error("Failed to open file for mapping");
     }
@@ -53,10 +53,8 @@ StatusOr<PlatformMapHandle> map_readonly(const std::filesystem::path& path) noex
         return make_win32_error("MapViewOfFile failed");
     }
 
-    return PlatformMapHandle{
-        .data = static_cast<const uint8_t*>(mapped),
-        .size = static_cast<size_t>(size.QuadPart)
-    };
+    return PlatformMapHandle{.data = static_cast<const uint8_t*>(mapped),
+                             .size = static_cast<size_t>(size.QuadPart)};
 }
 
 void unmap(PlatformMapHandle& handle) noexcept {
@@ -67,8 +65,10 @@ void unmap(PlatformMapHandle& handle) noexcept {
     }
 }
 
-Status advise(const PlatformMapHandle& handle, size_t offset, size_t length, PageAdvice advice) noexcept {
-    if (!handle.data) return {StatusCode::invalid_argument, "Cannot advise null mapping"};
+Status advise(const PlatformMapHandle& handle, size_t offset, size_t length,
+              PageAdvice advice) noexcept {
+    if (!handle.data)
+        return {StatusCode::invalid_argument, "Cannot advise null mapping"};
 
     if (advice == PageAdvice::WillNeed) {
         WIN32_MEMORY_RANGE_ENTRY range;
@@ -78,7 +78,8 @@ Status advise(const PlatformMapHandle& handle, size_t offset, size_t length, Pag
         HMODULE hKernel32 = ::GetModuleHandleW(L"kernel32.dll");
         if (hKernel32) {
             using PrefetchFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
-            auto pPrefetch = reinterpret_cast<PrefetchFn>(::GetProcAddress(hKernel32, "PrefetchVirtualMemory"));
+            auto pPrefetch =
+                reinterpret_cast<PrefetchFn>(::GetProcAddress(hKernel32, "PrefetchVirtualMemory"));
             if (pPrefetch) {
                 pPrefetch(::GetCurrentProcess(), 1, &range, 0);
             }
@@ -102,22 +103,10 @@ WritableFile& WritableFile::operator=(WritableFile&& other) noexcept {
     return *this;
 }
 
-WritableFile& WritableFile::operator=(WritableFile&& other) noexcept {
-    if (this != &other) {
-        close();
-        handle_ = other.handle_;
-        write_offset_ = other.write_offset_;
-        other.handle_ = -1;
-        other.write_offset_ = 0;
-    }
-    return *this;
-}
-
 StatusOr<WritableFile> WritableFile::create_exclusive(const std::filesystem::path& path) noexcept {
-    HANDLE hFile = ::CreateFileW(
-        path.c_str(), GENERIC_WRITE, 0, nullptr, 
-        CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-        
+    HANDLE hFile = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+
     if (hFile == INVALID_HANDLE_VALUE) {
         return make_win32_error("Failed to create exclusive file " + path.string());
     }
@@ -127,8 +116,9 @@ StatusOr<WritableFile> WritableFile::create_exclusive(const std::filesystem::pat
 }
 
 Status WritableFile::write_at(uint64_t offset, std::span<const uint8_t> data) noexcept {
-    if (!is_open()) return {StatusCode::failed_precondition, "File is not open"};
-    
+    if (!is_open())
+        return {StatusCode::failed_precondition, "File is not open"};
+
     size_t remaining = data.size();
     const uint8_t* ptr = data.data();
     uint64_t current_offset = offset;
@@ -160,18 +150,21 @@ Status WritableFile::append(std::span<const uint8_t> data) noexcept {
 }
 
 Status WritableFile::preallocate(uint64_t total_bytes) noexcept {
-    if (!is_open()) return {StatusCode::failed_precondition, "File is not open"};
-    
+    if (!is_open())
+        return {StatusCode::failed_precondition, "File is not open"};
+
     FILE_END_OF_FILE_INFO info;
     info.EndOfFile.QuadPart = total_bytes;
-    if (!::SetFileInformationByHandle(reinterpret_cast<HANDLE>(handle_), FileEndOfFileInfo, &info, sizeof(info))) {
+    if (!::SetFileInformationByHandle(reinterpret_cast<HANDLE>(handle_), FileEndOfFileInfo, &info,
+                                      sizeof(info))) {
         return make_win32_error("SetFileInformationByHandle (preallocate) failed");
     }
     return {};
 }
 
 Status WritableFile::flush() noexcept {
-    if (!is_open()) return {StatusCode::failed_precondition, "File is not open"};
+    if (!is_open())
+        return {StatusCode::failed_precondition, "File is not open"};
     if (!::FlushFileBuffers(reinterpret_cast<HANDLE>(handle_))) {
         return make_win32_error("FlushFileBuffers failed");
     }
@@ -194,16 +187,14 @@ bool WritableFile::is_open() const noexcept {
 }
 
 Status sync_directory(const std::filesystem::path& dir_path) noexcept {
-    HANDLE hDir = ::CreateFileW(
-        dir_path.c_str(), GENERIC_READ, 
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, 
-        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-        
+    HANDLE hDir = ::CreateFileW(dir_path.c_str(), GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+
     if (hDir == INVALID_HANDLE_VALUE) {
         return make_win32_error("Failed to open directory for sync");
     }
-    
+
     Status status;
     if (!::FlushFileBuffers(hDir)) {
         status = make_win32_error("Failed to sync directory");
@@ -214,8 +205,8 @@ Status sync_directory(const std::filesystem::path& dir_path) noexcept {
 
 std::filesystem::path staging_path_for(const std::filesystem::path& target) {
     static std::atomic<uint64_t> counter{0};
-    std::string tmp_name = target.filename().string() + ".tmp." + 
-                           std::to_string(::GetCurrentProcessId()) + "." + 
+    std::string tmp_name = target.filename().string() + ".tmp." +
+                           std::to_string(::GetCurrentProcessId()) + "." +
                            std::to_string(counter.fetch_add(1, std::memory_order_relaxed));
     return target.parent_path() / tmp_name;
 }
@@ -230,26 +221,26 @@ Status cleanup_orphaned_tmp_files(const std::filesystem::path& dir_path) noexcep
             }
         }
     }
-    if (ec) return {StatusCode::internal, "Error cleaning up temp files: " + ec.message()};
+    if (ec)
+        return {StatusCode::internal, "Error cleaning up temp files: " + ec.message()};
     return {};
 }
 
-Status atomic_replace(const std::filesystem::path& src_tmp, const std::filesystem::path& dst_target) noexcept {
+Status atomic_replace(const std::filesystem::path& src_tmp,
+                      const std::filesystem::path& dst_target) noexcept {
     int max_retries = 5;
     int backoff_ms = 10;
 
     for (int attempt = 0; attempt < max_retries; ++attempt) {
         bool success = false;
-        
+
         if (std::filesystem::exists(dst_target)) {
             // ReplaceFileW requires the destination to exist.
-            success = ::ReplaceFileW(
-                dst_target.c_str(), src_tmp.c_str(), nullptr, 
-                REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr) != 0;
+            success = ::ReplaceFileW(dst_target.c_str(), src_tmp.c_str(), nullptr,
+                                     REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr) != 0;
         } else {
-            success = ::MoveFileExW(
-                src_tmp.c_str(), dst_target.c_str(), 
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+            success = ::MoveFileExW(src_tmp.c_str(), dst_target.c_str(),
+                                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
         }
 
         if (success) {
@@ -268,6 +259,6 @@ Status atomic_replace(const std::filesystem::path& src_tmp, const std::filesyste
     return make_win32_error("Failed to atomic_replace after bounded retries");
 }
 
-}
+} // namespace vdb::internals::platform
 
 #endif
