@@ -65,6 +65,7 @@ void unmap(PlatformMapHandle& handle) noexcept {
     }
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 Status advise(const PlatformMapHandle& handle, size_t offset, size_t length, PageAdvice advice) {
     if (!handle.data)
         return {StatusCode::invalid_argument, "Cannot advise null mapping"};
