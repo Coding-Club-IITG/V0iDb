@@ -38,6 +38,18 @@ target_compile_definitions(vdb_foundation_oracle PRIVATE
     VDB_FOUNDATION_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/foundation.vdbfixture")
 gtest_discover_tests(vdb_foundation_oracle DISCOVERY_MODE PRE_TEST PROPERTIES LABELS differential)
 
+add_executable(vdb_internals_tests
+    unit/internals/storage_platform_test.cpp
+)
+target_link_libraries(vdb_internals_tests
+    PRIVATE
+        vdb::internals
+        vdb_build_options
+        vdb_sanitizers
+        GTest::gtest_main
+)
+gtest_discover_tests(vdb_internals_tests)
+
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     add_test(NAME fixture_reproducibility

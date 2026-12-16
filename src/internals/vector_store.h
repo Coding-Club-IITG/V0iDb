@@ -43,8 +43,7 @@ constexpr std::uint32_t pad_dimension(std::uint32_t logical_dim) noexcept {
     return (logical_dim + (vdb::dimension_multiple - 1U)) & ~(vdb::dimension_multiple - 1U);
 }
 
-VecStoreHeader make_vec_store_header(std::uint32_t num_vectors,
-                                     std::uint32_t logical_dim,
+VecStoreHeader make_vec_store_header(std::uint32_t num_vectors, std::uint32_t logical_dim,
                                      VecDType dtype = VecDType::kUInt8) noexcept;
 
 class VectorStore final : public vdb::VectorStore {

@@ -17,8 +17,7 @@ std::uint32_t compute_header_crc32c(const VecStoreHeader& header) noexcept {
 
 } // namespace
 
-VecStoreHeader make_vec_store_header(std::uint32_t num_vectors,
-                                     std::uint32_t logical_dim,
+VecStoreHeader make_vec_store_header(std::uint32_t num_vectors, std::uint32_t logical_dim,
                                      VecDType dtype) noexcept {
     VecStoreHeader header{};
     std::memcpy(header.magic, kVecStoreMagic.data(), kVecStoreMagic.size());
@@ -59,7 +58,8 @@ StatusOr<VectorStore> VectorStore::open_file(const std::filesystem::path& path) 
         return Status(StatusCode::corrupt_data, "VectorStore header CRC-32C mismatch");
     }
     if (header.dtype != static_cast<std::uint8_t>(VecDType::kUInt8)) {
-        return Status(StatusCode::invalid_argument, "Unsupported VectorStore dtype (only uint8 in v1)");
+        return Status(StatusCode::invalid_argument,
+                      "Unsupported VectorStore dtype (only uint8 in v1)");
     }
     if (header.logical_dim == 0U || header.logical_dim > vdb::max_dimension) {
         return Status(StatusCode::corrupt_data, "Invalid VectorStore logical dimension");
@@ -67,12 +67,13 @@ StatusOr<VectorStore> VectorStore::open_file(const std::filesystem::path& path) 
 
     const std::uint32_t expected_padded = pad_dimension(header.logical_dim);
     if (header.padded_dim != expected_padded) {
-        return Status(StatusCode::corrupt_data, "VectorStore padded_dim does not match 32-byte stride");
+        return Status(StatusCode::corrupt_data,
+                      "VectorStore padded_dim does not match 32-byte stride");
     }
 
-    const std::uint64_t expected_size =
-        static_cast<std::uint64_t>(sizeof(VecStoreHeader)) +
-        static_cast<std::uint64_t>(header.num_vectors) * static_cast<std::uint64_t>(header.padded_dim);
+    const std::uint64_t expected_size = static_cast<std::uint64_t>(sizeof(VecStoreHeader)) +
+                                        static_cast<std::uint64_t>(header.num_vectors) *
+                                            static_cast<std::uint64_t>(header.padded_dim);
     if (static_cast<std::uint64_t>(file.size()) != expected_size) {
         return Status(StatusCode::corrupt_data, "VectorStore file size does not match header");
     }
@@ -107,7 +108,8 @@ StatusOr<VectorStore> VectorStore::from_aligned_span(std::span<const std::uint8_
     const std::uint64_t expected_bytes =
         static_cast<std::uint64_t>(num_vectors) * static_cast<std::uint64_t>(padded);
     if (static_cast<std::uint64_t>(aligned_payload.size()) != expected_bytes) {
-        return Status(StatusCode::invalid_argument, "VectorStore span size does not match N * D_pad");
+        return Status(StatusCode::invalid_argument,
+                      "VectorStore span size does not match N * D_pad");
     }
 
     VectorStore store;
@@ -123,7 +125,8 @@ StatusOr<VectorView> VectorStore::at(RowId row) const {
     if (row >= num_vectors_) {
         return Status(StatusCode::invalid_argument, "VectorStore::at row out of bounds");
     }
-    const std::size_t rel_offset = static_cast<std::size_t>(row) * static_cast<std::size_t>(padded_dim_);
+    const std::size_t rel_offset =
+        static_cast<std::size_t>(row) * static_cast<std::size_t>(padded_dim_);
     record_byte_touch(file_base_offset_ + rel_offset, padded_dim_);
     return VectorView(payload_ptr_ + rel_offset, padded_dim_);
 }

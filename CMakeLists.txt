@@ -42,6 +42,8 @@ target_link_libraries(vdb_api PUBLIC vdb_contracts vdb_sanitizers PRIVATE vdb_bu
 
 add_library(vdb_internals STATIC
     src/internals/mapped_file.cpp
+    src/internals/vector_store.cpp
+    src/internals/sift1m_io.cpp
     src/internals/platform/platform_posix.cpp
     src/internals/platform/platform_win32.cpp
 )
