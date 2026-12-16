@@ -41,9 +41,18 @@ add_library(vdb::api ALIAS vdb_api)
 target_link_libraries(vdb_api PUBLIC vdb_contracts vdb_sanitizers PRIVATE vdb_build_options)
 
 add_library(vdb_internals STATIC
+    src/internals/mapped_file.cpp
     src/internals/platform/platform_posix.cpp
     src/internals/platform/platform_win32.cpp
 )
+
+target_include_directories(vdb_internals PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+option(VDB_PAGE_COUNTING "Enable deterministic 4KiB page-touch counting" ON)
+if(VDB_PAGE_COUNTING)
+    target_compile_definitions(vdb_internals PUBLIC VDB_PAGE_COUNTING)
+endif()
+
 add_library(vdb::internals ALIAS vdb_internals)
 target_link_libraries(vdb_internals PUBLIC vdb_contracts vdb_sanitizers PRIVATE vdb_build_options)
 
