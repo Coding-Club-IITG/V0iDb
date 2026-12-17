@@ -120,7 +120,7 @@ Status refresh_overlap(MutableHierarchy& hierarchy, std::size_t level, Counters&
     }
 
     std::vector<CentroidDistance> distances(children.rows * parents.rows, 0.0F);
-    const auto status = distance::l2_many_to_many(children, parents, distances, counters);
+    auto status = distance::l2_many_to_many(children, parents, distances, counters);
     if (!status.ok()) {
         return status;
     }
@@ -273,7 +273,7 @@ Status split_internal_node(MutableHierarchy& hierarchy, NodeRef node, const Conf
     right_indices.reserve(m);
 
     for (int iter = 0; iter < max_two_means_iters; ++iter) {
-        const auto status = distance::l2_many_to_many(staged_block, two_block, distances, counters);
+        auto status = distance::l2_many_to_many(staged_block, two_block, distances, counters);
         if (!status.ok()) {
             return status;
         }
@@ -397,8 +397,7 @@ StatusOr<PatchReport> patch_hierarchy_after_split(MutableHierarchy& hierarchy,
         report.root_promoted = true;
 
         if (hierarchy.upper_levels[0].owned_children[0].size() > config.branching_factor) {
-            const auto status =
-                split_internal_node(hierarchy, NodeRef{1, 0}, config, counters, report);
+            auto status = split_internal_node(hierarchy, NodeRef{1, 0}, config, counters, report);
             if (!status.ok()) {
                 return status;
             }
@@ -407,9 +406,8 @@ StatusOr<PatchReport> patch_hierarchy_after_split(MutableHierarchy& hierarchy,
         return report;
     }
 
-    const auto parent_or =
-        replace_child(hierarchy, 1, ChildSplit{split.old_id, split.left_id, split.right_id},
-                      counters);
+    const auto parent_or = replace_child(
+        hierarchy, 1, ChildSplit{split.old_id, split.left_id, split.right_id}, counters);
     if (!parent_or.ok()) {
         return parent_or.status();
     }

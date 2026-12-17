@@ -8,6 +8,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <span>
 #include <utility>
 #include <vector>
@@ -85,8 +86,9 @@ void add_posting_overlaps(PostingSlot& slot, const std::vector<OverlapEntry>& ad
     merged.insert(merged.end(), additions.begin(), additions.end());
 
     // Keep entries sorted by RowId; if a row appears twice, keep the newer distance.
-    std::stable_sort(merged.begin(), merged.end(),
-                     [](const OverlapEntry& a, const OverlapEntry& b) { return a.row < b.row; });
+    std::stable_sort(
+        merged.begin(), merged.end(),
+        [](const OverlapEntry& lhs, const OverlapEntry& rhs) { return lhs.row < rhs.row; });
 
     slot.overlap_rows.clear();
     slot.overlap_distances.clear();
@@ -103,10 +105,9 @@ void add_posting_overlaps(PostingSlot& slot, const std::vector<OverlapEntry>& ad
 }
 
 void remove_row_overlap(std::vector<RowOverlapEntry>& entries, PostingId posting) {
-    entries.erase(std::remove_if(entries.begin(), entries.end(),
-                                 [posting](const RowOverlapEntry& entry) {
-                                     return entry.posting == posting;
-                                 }),
+    entries.erase(std::remove_if(
+                      entries.begin(), entries.end(),
+                      [posting](const RowOverlapEntry& entry) { return entry.posting == posting; }),
                   entries.end());
 }
 
@@ -147,7 +148,7 @@ Status rescore_invalidated(std::span<const RowId> rows, MutableSegmentState& sta
     std::vector<Counters> local_counters(rows.size());
     const float factor = overlap_sq_factor();
 
-    const auto parallel_status = exec.foreground.parallel_for(
+    auto parallel_status = exec.foreground.parallel_for(
         rows.size(), /*grain=*/1, [&](std::size_t begin, std::size_t end, std::size_t) -> Status {
             if (use_exact) {
                 std::vector<CentroidDistance> distances(k, 0.0F);
@@ -157,8 +158,8 @@ Status rescore_invalidated(std::span<const RowId> rows, MutableSegmentState& sta
                     if (!vector.ok()) {
                         return vector.status();
                     }
-                    const auto status = distance::l2_one_to_many(vector.value(), all_centroids,
-                                                                 distances, local_counters[i]);
+                    auto status = distance::l2_one_to_many(vector.value(), all_centroids, distances,
+                                                           local_counters[i]);
                     if (!status.ok()) {
                         return status;
                     }
@@ -221,8 +222,8 @@ Status rescore_invalidated(std::span<const RowId> rows, MutableSegmentState& sta
                     }
                 }
                 std::sort(out.new_overlaps.begin(), out.new_overlaps.end(),
-                          [](const RowOverlapEntry& a, const RowOverlapEntry& b) {
-                              return a.posting < b.posting;
+                          [](const RowOverlapEntry& lhs, const RowOverlapEntry& rhs) {
+                              return lhs.posting < rhs.posting;
                           });
             }
             return {};
@@ -269,8 +270,7 @@ StatusOr<std::vector<PostingId>> filter_candidate_postings(const MutableSegmentS
     const auto two_centroids = pack_split_centroids(state, split);
     const CentroidBlock two_block{two_centroids, 2, state.dimension, state.stride};
     std::vector<CentroidDistance> distances(k * 2, 0.0F);
-    const auto status =
-        distance::l2_many_to_many(state.centroids.view(), two_block, distances, counters);
+    auto status = distance::l2_many_to_many(state.centroids.view(), two_block, distances, counters);
     if (!status.ok()) {
         return status;
     }
@@ -285,7 +285,8 @@ StatusOr<std::vector<PostingId>> filter_candidate_postings(const MutableSegmentS
         }
         const double min_sq = std::min<double>(distances[2 * p], distances[2 * p + 1]);
         const double min_distance = std::sqrt(std::max(0.0, min_sq));
-        const double bound = factor * static_cast<double>(state.postings[p].radius) * 1.00001 + 1e-5;
+        const double bound =
+            factor * static_cast<double>(state.postings[p].radius) * 1.00001 + 1e-5;
         if (min_distance <= bound) {
             candidates.push_back(static_cast<PostingId>(p));
         }
@@ -325,7 +326,7 @@ Status repair_after_split(MutableSegmentState& state, const SplitResult& split,
         const CentroidBlock two_block{two_centroids, 2, state.dimension, state.stride};
         const float factor = overlap_sq_factor();
 
-        const auto parallel_status = exec.foreground.parallel_for(
+        auto parallel_status = exec.foreground.parallel_for(
             candidates.size(), /*grain=*/1,
             [&](std::size_t begin, std::size_t end, std::size_t) -> Status {
                 std::array<CentroidDistance, 2> pair_distances{0.0F, 0.0F};
@@ -341,8 +342,8 @@ Status repair_after_split(MutableSegmentState& state, const SplitResult& split,
                         if (!vector.ok()) {
                             return vector.status();
                         }
-                        const auto status = distance::l2_one_to_many(
-                            vector.value(), two_block, pair_distances, delta.counters);
+                        auto status = distance::l2_one_to_many(vector.value(), two_block,
+                                                               pair_distances, delta.counters);
                         if (!status.ok()) {
                             return status;
                         }

@@ -92,8 +92,7 @@ Status compute_centroid_and_radius(const VectorStore& vectors, std::span<const R
         if (!vector.ok()) {
             return vector.status();
         }
-        const auto status =
-            distance::l2_one_to_many(vector.value(), one_centroid, distance, counters);
+        auto status = distance::l2_one_to_many(vector.value(), one_centroid, distance, counters);
         if (!status.ok()) {
             return status;
         }
@@ -161,8 +160,7 @@ StatusOr<SplitResult> split_posting(MutableSegmentState& state, PostingId target
 
     // Standard 2-means loop.
     for (int iter = 0; iter < max_two_means_iters; ++iter) {
-        const auto status =
-            distance::l2_many_to_many(vector_block, centroid_block, distances, counters);
+        auto status = distance::l2_many_to_many(vector_block, centroid_block, distances, counters);
         if (!status.ok()) {
             return status;
         }
@@ -221,8 +219,8 @@ StatusOr<SplitResult> split_posting(MutableSegmentState& state, PostingId target
     float left_radius = 0.0F;
     float right_radius = 0.0F;
 
-    auto status =
-        compute_centroid_and_radius(*state.vectors, left_rows, left_centroid, left_radius, counters);
+    auto status = compute_centroid_and_radius(*state.vectors, left_rows, left_centroid, left_radius,
+                                              counters);
     if (!status.ok()) {
         return status;
     }
@@ -236,12 +234,11 @@ StatusOr<SplitResult> split_posting(MutableSegmentState& state, PostingId target
     for (const auto row : state.postings[target].overlap_rows) {
         if (row < state.routing.overlaps.size()) {
             auto& entries = state.routing.overlaps[row];
-            entries.erase(
-                std::remove_if(entries.begin(), entries.end(),
-                               [target](const RowOverlapEntry& entry) {
-                                   return entry.posting == target;
-                               }),
-                entries.end());
+            entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                         [target](const RowOverlapEntry& entry) {
+                                             return entry.posting == target;
+                                         }),
+                          entries.end());
         }
     }
 
