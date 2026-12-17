@@ -16,7 +16,9 @@ struct PostingView {
     PostingId id = 0;
     std::span<const float> centroid;
     std::span<const RowId> owned;
-    std::span<const OverlapEntry> overlap;
+    // Parallel spans of equal length; distances are squared L2.
+    std::span<const RowId> overlap_rows;
+    std::span<const CentroidDistance> overlap_distances;
     float radius = 0; // Maximum Euclidean distance over owned rows (unsquared).
 };
 

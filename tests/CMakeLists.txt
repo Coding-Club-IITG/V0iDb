@@ -43,3 +43,128 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME fixture_reproducibility
         COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/python/gen_fixtures.py" --check)
 endif()
+
+# Unit tests for the FixedArena allocator
+add_executable(vdb_arena_tests
+    unit/internals/fixed_arena_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/internals/fixed_arena.cpp
+)
+
+target_include_directories(vdb_arena_tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/internals
+)
+
+target_link_libraries(vdb_arena_tests PRIVATE
+    vdb_contracts
+    vdb_build_options
+    GTest::gtest_main
+)
+
+gtest_discover_tests(vdb_arena_tests
+    DISCOVERY_MODE PRE_TEST
+    PROPERTIES LABELS unit
+)
+
+# Unit tests for the owning CSR container
+add_executable(vdb_csr_tests unit/internals/csr_array_test.cpp)
+target_include_directories(vdb_csr_tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/internals
+)
+target_link_libraries(vdb_csr_tests PRIVATE
+    vdb_contracts
+    vdb_build_options
+    GTest::gtest_main
+)
+gtest_discover_tests(vdb_csr_tests
+    DISCOVERY_MODE PRE_TEST
+    PROPERTIES LABELS unit
+)
+
+# Unit tests for optional metadata storage
+add_executable(vdb_meta_store_tests
+    unit/internals/meta_store_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/internals/meta_store.cpp
+)
+target_include_directories(vdb_meta_store_tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/internals
+)
+target_link_libraries(vdb_meta_store_tests PRIVATE
+    vdb_contracts
+    vdb_build_options
+    GTest::gtest_main
+)
+gtest_discover_tests(vdb_meta_store_tests
+    DISCOVERY_MODE PRE_TEST
+    PROPERTIES LABELS unit
+)
+
+# Writer-side SegmentIO input validation
+add_executable(vdb_segment_io_tests
+    unit/internals/segment_io_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/internals/segment_io.cpp
+)
+target_include_directories(vdb_segment_io_tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/internals
+)
+target_link_libraries(vdb_segment_io_tests PRIVATE
+    vdb_contracts
+    vdb_build_options
+    GTest::gtest_main
+)
+gtest_discover_tests(vdb_segment_io_tests
+    DISCOVERY_MODE PRE_TEST
+    PROPERTIES LABELS unit
+)
+
+# Portable numeric encoding and CRC-32C
+add_executable(vdb_binary_encoding_tests
+    unit/internals/binary_encoding_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/internals/binary_encoding.cpp
+)
+target_include_directories(vdb_binary_encoding_tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/internals
+)
+target_link_libraries(vdb_binary_encoding_tests PRIVATE
+    vdb_contracts
+    vdb_build_options
+    GTest::gtest_main
+)
+gtest_discover_tests(vdb_binary_encoding_tests
+    DISCOVERY_MODE PRE_TEST
+    PROPERTIES LABELS unit
+)
+
+# Binary segment-file reading, writing, and error handling
+add_executable(vdb_segment_file_tests
+    unit/internals/segment_file_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/internals/segment_file.cpp
+    ${PROJECT_SOURCE_DIR}/src/internals/binary_encoding.cpp
+)
+target_include_directories(vdb_segment_file_tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/internals
+)
+target_link_libraries(vdb_segment_file_tests PRIVATE
+    vdb_contracts
+    vdb_build_options
+    GTest::gtest_main
+)
+gtest_discover_tests(vdb_segment_file_tests
+    DISCOVERY_MODE PRE_TEST
+    PROPERTIES LABELS unit
+)
+
+add_executable(vdb_segment_layout_tests
+    unit/internals/segment_layout_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/internals/segment_layout.cpp
+    ${PROJECT_SOURCE_DIR}/src/internals/segment_io.cpp
+    ${PROJECT_SOURCE_DIR}/src/internals/segment_file.cpp
+    ${PROJECT_SOURCE_DIR}/src/internals/binary_encoding.cpp
+)
+target_include_directories(vdb_segment_layout_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/internals)
+target_link_libraries(vdb_segment_layout_tests PRIVATE
+    vdb_contracts vdb_build_options GTest::gtest_main)
+gtest_discover_tests(vdb_segment_layout_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
+add_executable(vdb_segment_store_tests unit/internals/segment_store_test.cpp)
+target_link_libraries(vdb_segment_store_tests PRIVATE vdb_formats vdb_build_options GTest::gtest_main)
+gtest_discover_tests(vdb_segment_store_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
