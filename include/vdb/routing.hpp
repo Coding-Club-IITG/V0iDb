@@ -9,12 +9,17 @@
 
 namespace vdb::routing {
 
-// Borrowed from SegmentRead. Routing overlap allows children to have multiple parents.
-struct HierarchyView {
+struct HierarchyLevelView {
     CentroidBlock centroids;
-    CsrView<NodeId> children;
-    std::span<const PostingId> leaf_postings; // invalid_posting for internal nodes.
-    NodeId root = 0;
+    CsrView<NodeId> owned_children;
+    CsrView<NodeId> overlap_children;
+};
+
+// Borrowed from SegmentRead, including the level descriptors themselves.
+// Level 0 reuses posting centroids: its node IDs are PostingIds.
+// Upper-level children reference nodes in the preceding level.
+struct HierarchyView {
+    std::span<const HierarchyLevelView> levels;
 };
 
 struct Candidate {

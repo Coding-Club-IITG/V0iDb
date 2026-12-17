@@ -8,7 +8,7 @@
 namespace vdb {
 
 using VecId = std::uint64_t; // External ID.
-using RowId = std::uint64_t; // Segment-local row.
+using RowId = std::uint32_t; // Segment-local row; segments contain fewer than 2^32 rows.
 using SegmentId = std::uint64_t;
 using PostingId = std::uint32_t;
 using NodeId = std::uint32_t;
