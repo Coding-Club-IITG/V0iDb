@@ -110,7 +110,9 @@ StatusOr<SplitResult> split_posting(MutableSegmentState& state, PostingId target
     if (state.vectors == nullptr || target >= state.postings.size()) {
         return invalid("invalid segment state or target posting");
     }
-    if (state.postings[target].owned.size() < 2) {
+    const auto& source_owned = state.postings[target].owned;
+    const auto n = source_owned.size();
+    if (n < 2) {
         return Status{StatusCode::failed_precondition, "need at least 2 owned rows to split"};
     }
 
@@ -118,9 +120,8 @@ StatusOr<SplitResult> split_posting(MutableSegmentState& state, PostingId target
     const auto stride = state.stride;
 
     // Sort rows so the split is deterministic regardless of insertion order.
-    std::vector<RowId> old_owned = state.postings[target].owned;
+    std::vector<RowId> old_owned = source_owned;
     std::sort(old_owned.begin(), old_owned.end());
-    const auto n = old_owned.size();
 
     // Copy owned vectors into a flat buffer for batch distance computation.
     std::vector<std::uint8_t> buffer(n * stride, 0);
