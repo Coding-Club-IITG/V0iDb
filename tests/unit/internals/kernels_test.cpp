@@ -526,6 +526,42 @@ TEST(DistanceManyToMany, FloatAgainstFloatMatchesExpandedReference) {
     }
 }
 
+TEST(DistanceManyToMany, BothInputTypesMatchDirectReference) {
+    std::mt19937 random(20261223U);
+    constexpr std::uint32_t kDimension = 33U;
+    constexpr std::uint32_t kStride = 64U;
+    constexpr std::size_t kVectors = 13U;
+    constexpr std::size_t kCentroids = 9U;
+    PaddedRows bytes(kVectors, kDimension, kStride);
+    PaddedFloatRows floats(kVectors, kDimension, kStride);
+    PaddedFloatRows centroids(kCentroids, kDimension, kStride);
+    bytes.fill_random(random);
+    floats.fill_random(random);
+    centroids.fill_random(random);
+
+    std::vector<CentroidDistance> byte_out(kVectors * kCentroids, -1.0F);
+    std::vector<CentroidDistance> float_out(kVectors * kCentroids, -1.0F);
+    Counters byte_counters;
+    Counters float_counters;
+    ASSERT_TRUE(distance::l2_many_to_many(bytes.view(), centroids.view(), byte_out, byte_counters)
+                    .ok());
+    ASSERT_TRUE(distance::l2_many_to_many(floats.view(), centroids.view(), float_out, float_counters)
+                    .ok());
+    for (std::size_t v = 0; v < kVectors; ++v) {
+        for (std::size_t c = 0; c < kCentroids; ++c) {
+            const std::size_t index = v * kCentroids + c;
+            expect_close(byte_out[index],
+                         distance_ref::l2_sq_u8_f32(bytes.row(v), centroids.row(c), kDimension),
+                         kExpandedDirectRelativeTolerance, "uint8 vs direct reference");
+            expect_close(float_out[index],
+                         distance_ref::l2_sq_f32(floats.row(v), centroids.row(c), kDimension),
+                         kExpandedDirectRelativeTolerance, "float vs direct reference");
+        }
+    }
+    EXPECT_EQ(byte_counters.centroid_distances, kVectors * kCentroids);
+    EXPECT_EQ(float_counters.centroid_distances, kVectors * kCentroids);
+}
+
 TEST(DistanceManyToMany, AgreesWithLoopOfOneToManyWithinExpandedTolerance) {
     std::mt19937 random(20261221U);
     constexpr std::uint32_t kStride = 128U;

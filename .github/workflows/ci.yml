@@ -77,3 +77,13 @@ jobs:
         with:
           name: result-order-benchmark
           path: build/release/result-order.json
+      - name: Run distance benchmarks
+        if: matrix.preset == 'release'
+        run: nix-shell --run './build/release/bench/vdb_distance_benchmark --benchmark_min_time=0.1s --benchmark_repetitions=5 --benchmark_out=build/release/distance.json --benchmark_out_format=json'
+      - name: Upload distance benchmark results
+        if: matrix.preset == 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: distance-benchmark
+          path: build/release/distance.json
+          if-no-files-found: error
