@@ -168,3 +168,22 @@ gtest_discover_tests(vdb_segment_layout_tests DISCOVERY_MODE PRE_TEST PROPERTIES
 add_executable(vdb_segment_store_tests unit/internals/segment_store_test.cpp)
 target_link_libraries(vdb_segment_store_tests PRIVATE vdb_formats vdb_build_options GTest::gtest_main)
 gtest_discover_tests(vdb_segment_store_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
+# Isolated fitting tests: these substitutes are never linked into production.
+find_package(Threads REQUIRED)
+add_library(vdb_clustering_test_support STATIC support/static_clustering_test_support.cpp)
+target_include_directories(vdb_clustering_test_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/support)
+target_link_libraries(vdb_clustering_test_support
+    PUBLIC vdb_contracts vdb_sanitizers Threads::Threads
+    PRIVATE vdb_build_options)
+add_executable(vdb_static_clustering_tests unit/static/minibatch_kmeans_test.cpp)
+target_link_libraries(vdb_static_clustering_tests PRIVATE
+    vdb_static_clustering vdb_clustering_test_support vdb_build_options GTest::gtest_main)
+gtest_discover_tests(vdb_static_clustering_tests
+    DISCOVERY_MODE PRE_TEST PROPERTIES LABELS "unit;static_clustering")
+
+add_executable(vdb_static_clustering_oracle differential/minibatch_kmeans_oracle.cpp)
+target_link_libraries(vdb_static_clustering_oracle PRIVATE
+    vdb_static_clustering vdb_clustering_test_support vdb_build_options GTest::gtest_main)
+gtest_discover_tests(vdb_static_clustering_oracle
+    DISCOVERY_MODE PRE_TEST PROPERTIES LABELS "differential;static_clustering")

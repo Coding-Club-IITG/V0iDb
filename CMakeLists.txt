@@ -47,6 +47,7 @@ add_library(vdb_internals STATIC
 add_library(vdb::internals ALIAS vdb_internals)
 target_link_libraries(vdb_internals PUBLIC vdb_contracts vdb_sanitizers PRIVATE vdb_build_options)
 add_subdirectory(src/internals)
+add_subdirectory(src/clustering/static)
 
 include(CTest)
 if(BUILD_TESTING)
