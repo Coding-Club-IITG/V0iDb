@@ -16,12 +16,17 @@ namespace {
 using test_support::TestPool;
 using test_support::TestVectors;
 
-KMeansResult make_centroids(std::uint32_t dimension, std::size_t count) {
+struct CentroidShape {
+    std::uint32_t dimension;
+    std::size_t count;
+};
+
+KMeansResult make_centroids(CentroidShape shape) {
     KMeansResult result;
-    result.dimension = dimension;
-    result.stride = ((dimension + 31) / 32) * 32;
-    result.centroids.assign(count * result.stride, 0.0F);
-    result.cluster_counts.assign(count, 300.0);
+    result.dimension = shape.dimension;
+    result.stride = ((shape.dimension + 31) / 32) * 32;
+    result.centroids.assign(shape.count * result.stride, 0.0F);
+    result.cluster_counts.assign(shape.count, 300.0);
     return result;
 }
 
@@ -114,7 +119,7 @@ TEST(MiniBatchKMeansTest, InvalidSamplingLeavesRandomStateUnchanged) {
 
 TEST(MiniBatchKMeansTest, CapacityPenaltyCanChooseANonNearestCentroid) {
     TestVectors vectors(2, 1);
-    auto fit = make_centroids(1, 2);
+    auto fit = make_centroids({1, 2});
     fit.centroids[32] = 0.25F;
     fit.cluster_counts = {1000.0, 0.0};
     const auto old_centroids = fit.centroids;
@@ -135,7 +140,7 @@ TEST(MiniBatchKMeansTest, CapacityPenaltyCanChooseANonNearestCentroid) {
 
 TEST(MiniBatchKMeansTest, TiesChooseLowestIdWithoutAHardCapacityLimit) {
     TestVectors vectors(2, 1);
-    auto fit = make_centroids(1, 2);
+    auto fit = make_centroids({1, 2});
     fit.cluster_counts = {1000, 1000};
     TestPool pool(2);
     ExecutionContext execution{pool, pool};
@@ -148,7 +153,7 @@ TEST(MiniBatchKMeansTest, TiesChooseLowestIdWithoutAHardCapacityLimit) {
 
 TEST(MiniBatchKMeansTest, RejectsInvalidFittingStateBeforeScheduling) {
     TestVectors vectors(1, 1);
-    auto fit = make_centroids(1, 2);
+    auto fit = make_centroids({1, 2});
     TestPool pool(2);
     ExecutionContext execution{pool, pool};
     Counters counters;
@@ -172,7 +177,7 @@ TEST(MiniBatchKMeansTest, RejectsInvalidFittingStateBeforeScheduling) {
 
 TEST(MiniBatchKMeansTest, RejectsInvalidSampledRowsAndCounterOverflow) {
     TestVectors vectors(1, 1);
-    auto fit = make_centroids(1, 1);
+    auto fit = make_centroids({1, 1});
     TestPool pool(2);
     ExecutionContext execution{pool, pool};
     Counters counters;
@@ -189,7 +194,7 @@ TEST(MiniBatchKMeansTest, AssignmentJoinsChunksAndReturnsLowestChunkError) {
     TestVectors vectors(12289, 1);
     vectors.failed_row = 4097;
     vectors.second_failed_row = 8194;
-    auto fit = make_centroids(1, 2);
+    auto fit = make_centroids({1, 2});
     std::vector<RowId> rows(12289);
     std::iota(rows.begin(), rows.end(), RowId{0});
     for (const auto workers : {1u, 2u, 4u, 16u}) {
@@ -209,7 +214,7 @@ TEST(MiniBatchKMeansTest, UpdatesByCumulativeWeightAndPreservesUntouchedCentroid
     vectors.data[32] = 2;
     vectors.data[64] = 8;
     vectors.data[96] = 10;
-    auto fit = make_centroids(1, 3);
+    auto fit = make_centroids({1, 3});
     fit.centroids[64] = 77;
     const auto frozen = fit.cluster_counts;
     detail::KMeansUpdateState state;
@@ -234,7 +239,7 @@ TEST(MiniBatchKMeansTest, UpdatesByCumulativeWeightAndPreservesUntouchedCentroid
 
 TEST(MiniBatchKMeansTest, UpdateErrorsLeaveCentroidsAndCumulativeStateUnchanged) {
     TestVectors vectors(2, 1);
-    auto fit = make_centroids(1, 2);
+    auto fit = make_centroids({1, 2});
     const auto before = fit.centroids;
     const auto frozen = fit.cluster_counts;
     detail::KMeansUpdateState state;
@@ -262,7 +267,7 @@ TEST(MiniBatchKMeansTest, UpdateErrorsLeaveCentroidsAndCumulativeStateUnchanged)
 
 TEST(MiniBatchKMeansTest, EmptyBatchesDoNotScheduleOrMutateState) {
     TestVectors vectors(1, 1);
-    auto fit = make_centroids(1, 2);
+    auto fit = make_centroids({1, 2});
     detail::KMeansUpdateState state;
     TestPool pool(2);
     ExecutionContext execution{pool, pool};
@@ -349,7 +354,7 @@ TEST(MiniBatchKMeansTest, FitIsBitIdenticalAcrossWorkerCountsAndSchedulingOrders
         for (std::size_t row = 0; row < test.rows; ++row) {
             for (std::uint32_t d = 0; d < test.dimension; ++d) {
                 vectors.data[row * vectors.stride() + d] =
-                    static_cast<std::uint8_t>((row * 17 + d * 13) % 256);
+                    static_cast<std::uint8_t>((row * 17 + static_cast<std::size_t>(d) * 13) % 256);
             }
         }
         const auto original = vectors.data;

@@ -66,7 +66,7 @@ std::uint32_t random_interval(std::mt19937& random, std::uint32_t maximum) {
     return value;
 }
 
-std::vector<RowId> sample_without_replacement(RowId rows, std::size_t count, std::mt19937& random) {
+std::vector<RowId> sample_without_replacement(RowId rows, std::mt19937& random, std::size_t count) {
     // RandomState takes a prefix of a full Fisher-Yates permutation. Keep its
     // draw order even for small samples or a sample containing all input rows.
     std::vector<RowId> selected(rows);
@@ -113,7 +113,7 @@ Status validate_fitting(const VectorStore& vectors, const KMeansResult& fitting)
     }
     KMeansOptions validation_options;
     validation_options.centroid_count = static_cast<std::uint32_t>(count);
-    const auto status = validate_initialization(vectors, validation_options);
+    auto status = validate_initialization(vectors, validation_options);
     if (!status.ok()) {
         return status;
     }
@@ -170,7 +170,8 @@ detail::update_minibatch_centroids(const VectorStore& vectors, std::span<const R
             [&](std::size_t begin, std::size_t end, std::size_t chunk_index) -> Status {
                 try {
                     auto& chunk = chunks[chunk_index];
-                    chunk.ids.assign(assignments.begin() + begin, assignments.begin() + end);
+                    const auto chunk_assignments = assignments.subspan(begin, end - begin);
+                    chunk.ids.assign(chunk_assignments.begin(), chunk_assignments.end());
                     std::sort(chunk.ids.begin(), chunk.ids.end());
                     chunk.ids.erase(std::unique(chunk.ids.begin(), chunk.ids.end()),
                                     chunk.ids.end());
@@ -313,7 +314,7 @@ StatusOr<std::vector<PostingId>> detail::assign_minibatch(const VectorStore& vec
                             return Status(StatusCode::invalid_argument,
                                           "invalid sampled vector shape or padding");
                         }
-                        const auto distance_status =
+                        auto distance_status =
                             distance::l2_one_to_many(values, centroids, distances, local_counters);
                         if (!distance_status.ok()) {
                             return distance_status;
@@ -373,7 +374,7 @@ StatusOr<std::vector<RowId>> detail::sample_minibatch_rows(std::uint64_t row_cou
     try {
         const auto rows = static_cast<RowId>(row_count);
         const auto count = std::min(batch_size, static_cast<std::size_t>(rows));
-        return sample_without_replacement(rows, count, random);
+        return sample_without_replacement(rows, random, count);
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::resource_exhausted, "batch sampling allocation failed");
     } catch (const std::length_error&) {
@@ -400,7 +401,7 @@ StatusOr<KMeansResult> detail::initialize_minibatch_kmeans(const VectorStore& ve
                 row = random_interval(random, rows - 1);
             }
         } else {
-            selected = sample_without_replacement(rows, count, random);
+            selected = sample_without_replacement(rows, random, count);
         }
         std::sort(selected.begin(), selected.end());
 

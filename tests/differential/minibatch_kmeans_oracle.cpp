@@ -145,8 +145,8 @@ TEST(MiniBatchKMeansOracleTest, SampledFitsMatchSerialWithCompleteAndPartialEpoc
     TestVectors vectors(97, 7);
     for (std::size_t row = 0; row < vectors.size(); ++row) {
         for (std::uint32_t d = 0; d < vectors.dimension(); ++d) {
-            vectors.data[row * vectors.stride() + d] =
-                static_cast<std::uint8_t>((row * 37 + d * 19 + row / 3) % 256);
+            vectors.data[row * vectors.stride() + d] = static_cast<std::uint8_t>(
+                (row * 37 + static_cast<std::size_t>(d) * 19 + row / 3) % 256);
         }
     }
     for (const auto seed : {0u, 42u, std::numeric_limits<std::uint32_t>::max()}) {
@@ -183,7 +183,8 @@ TEST(MiniBatchKMeansOracleTest, IdenticalVectorsAndExcessCentroidsMatchSerial) {
     for (const auto rows : {1u, 3u, 11u}) {
         TestVectors vectors(rows, 33);
         for (std::size_t row = 0; row < rows; ++row) {
-            std::fill_n(vectors.data.begin() + row * vectors.stride(), 33, std::uint8_t{17});
+            auto values = std::span(vectors.data).subspan(row * vectors.stride(), 33);
+            std::fill(values.begin(), values.end(), std::uint8_t{17});
         }
         KMeansOptions options;
         options.centroid_count = 5;
