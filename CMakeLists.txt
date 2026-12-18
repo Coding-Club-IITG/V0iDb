@@ -43,9 +43,31 @@ target_link_libraries(vdb_api PUBLIC vdb_contracts vdb_sanitizers PRIVATE vdb_bu
 add_library(vdb_internals STATIC
     src/internals/platform/platform_posix.cpp
     src/internals/platform/platform_win32.cpp
+    src/internals/distance.cpp
+    src/internals/scan.cpp
 )
 add_library(vdb::internals ALIAS vdb_internals)
+target_include_directories(vdb_internals PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(vdb_internals PUBLIC vdb_contracts vdb_sanitizers PRIVATE vdb_build_options)
+option(VDB_VECTORISATION_REPORT "Emit per-loop vectorisation reports for the kernels" OFF)
+if(VDB_VECTORISATION_REPORT)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        set(vdb_vec_report_flags -fopt-info-vec-optimized -fopt-info-vec-missed)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set(vdb_vec_report_flags
+            -Rpass=loop-vectorize -Rpass-missed=loop-vectorize -Rpass-analysis=loop-vectorize)
+    elseif(MSVC)
+        set(vdb_vec_report_flags /Qvec-report:2)
+    else()
+        message(WARNING "VDB_VECTORISATION_REPORT: no report flags for ${CMAKE_CXX_COMPILER_ID}")
+        set(vdb_vec_report_flags "")
+    endif()
+    if(vdb_vec_report_flags)
+        set_property(SOURCE src/internals/distance.cpp
+                     APPEND PROPERTY COMPILE_OPTIONS ${vdb_vec_report_flags})
+    endif()
+endif()
+
 add_subdirectory(src/internals)
 
 include(CTest)
