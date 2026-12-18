@@ -12,8 +12,7 @@ namespace {
 
 constexpr std::uint32_t kNoStamp = 0U;
 
-[[nodiscard]] CentroidDistance centroid_distance(VectorView query,
-                                                 std::span<const float> centroid,
+[[nodiscard]] CentroidDistance centroid_distance(VectorView query, std::span<const float> centroid,
                                                  std::uint32_t dimension) noexcept {
     float accumulator = 0.0F;
     for (std::uint32_t i = 0; i < dimension; ++i) {
@@ -44,8 +43,7 @@ constexpr std::uint32_t kNoStamp = 0U;
         const VectorBlock single{vector_or.value(), 1U, store.dimension(), store.stride()};
         ScanDistance distance = 0;
         std::span<ScanDistance> sink(&distance, 1U);
-        if (Status status = distance::l2_one_to_many(query, single, sink, counters);
-            !status.ok()) {
+        if (Status status = distance::l2_one_to_many(query, single, sink, counters); !status.ok()) {
             return status;
         }
         if (Status status = out.push(Result{id_or.value(), distance}); !status.ok()) {
@@ -55,7 +53,7 @@ constexpr std::uint32_t kNoStamp = 0U;
     return {};
 }
 
-}
+} // namespace
 
 void SeenSet::reset(std::size_t row_count) {
     stamps_.assign(row_count, kNoStamp);
@@ -124,9 +122,8 @@ Status posting(VectorView query, const VectorStore& store, const PostingView& po
         !status.ok()) {
         return status;
     }
-    if (Status status = scan_rows(posting.overlap_rows,
-                                  "Posting overlap row is outside the store", query, store, seen,
-                                  counters, out);
+    if (Status status = scan_rows(posting.overlap_rows, "Posting overlap row is outside the store",
+                                  query, store, seen, counters, out);
         !status.ok()) {
         return status;
     }
@@ -135,4 +132,4 @@ Status posting(VectorView query, const VectorStore& store, const PostingView& po
     return {};
 }
 
-}
+} // namespace vdb::scan

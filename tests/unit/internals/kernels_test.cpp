@@ -101,9 +101,9 @@ class TopKDouble final : public TopK {
         if (k_ == 0U) {
             return Status(StatusCode::failed_precondition, "TopK used before reset");
         }
-        const auto existing = std::find_if(
-            candidates_.begin(), candidates_.end(),
-            [candidate](const Result& held) { return held.id == candidate.id; });
+        const auto existing =
+            std::find_if(candidates_.begin(), candidates_.end(),
+                         [candidate](const Result& held) { return held.id == candidate.id; });
         if (existing != candidates_.end()) {
             existing->distance = std::min(existing->distance, candidate.distance);
             return {};
@@ -190,8 +190,7 @@ template <typename T>
 }
 
 [[nodiscard]] CentroidDistance l2_ref_expanded(std::span<const float> x,
-                                               std::span<const float> centroid,
-                                               std::uint32_t dim) {
+                                               std::span<const float> centroid, std::uint32_t dim) {
     return expanded_ref<float>(x, centroid, dim);
 }
 
@@ -263,8 +262,8 @@ class PaddedFloatRows {
     }
 
     [[nodiscard]] std::span<const float> row(std::size_t index) const {
-        return std::span<const float>(storage_).subspan(
-            index * static_cast<std::size_t>(stride_), stride_);
+        return std::span<const float>(storage_).subspan(index * static_cast<std::size_t>(stride_),
+                                                        stride_);
     }
 
   private:
@@ -400,7 +399,7 @@ TEST(DistanceIntegerKernel, InvalidShapesLeaveOutputUnchanged) {
     const std::vector<std::uint8_t> query(kStride, std::uint8_t{5});
 
     const auto expect_rejected = [](const char* what, VectorView bad_query, VectorBlock bad_base,
-                                   std::size_t out_size) {
+                                    std::size_t out_size) {
         std::vector<ScanDistance> out(out_size, -12345);
         Counters counters;
         const Status status = distance::l2_one_to_many(bad_query, bad_base, out, counters);
@@ -526,8 +525,7 @@ TEST(DistanceManyToMany, FloatAgainstFloatMatchesExpandedReference) {
 
     std::vector<CentroidDistance> out(kVectors * kCentroids, -1.0F);
     Counters counters;
-    ASSERT_TRUE(
-        distance::l2_many_to_many(vectors.view(), centroids.view(), out, counters).ok());
+    ASSERT_TRUE(distance::l2_many_to_many(vectors.view(), centroids.view(), out, counters).ok());
 
     for (std::size_t v = 0; v < kVectors; ++v) {
         for (std::size_t c = 0; c < kCentroids; ++c) {
@@ -558,12 +556,12 @@ TEST(DistanceManyToMany, AgreesWithLoopOfOneToManyWithinExpandedTolerance) {
     for (std::size_t v = 0; v < kVectors; ++v) {
         std::vector<CentroidDistance> direct(kCentroids, -1.0F);
         Counters direct_counters;
-        ASSERT_TRUE(distance::l2_one_to_many(vectors.row(v), centroids.view(), direct,
-                                             direct_counters)
-                        .ok());
+        ASSERT_TRUE(
+            distance::l2_one_to_many(vectors.row(v), centroids.view(), direct, direct_counters)
+                .ok());
         for (std::size_t c = 0; c < kCentroids; ++c) {
-            expect_close(blocked[(v * kCentroids) + c], direct[c],
-                         kExpandedDirectRelativeTolerance, "expanded vs direct");
+            expect_close(blocked[(v * kCentroids) + c], direct[c], kExpandedDirectRelativeTolerance,
+                         "expanded vs direct");
         }
     }
 }
@@ -687,9 +685,9 @@ TEST(ScanPosting, ScoresOwnedRowsExactlyAndResolvesExternalIds) {
     ASSERT_TRUE(out.reset(owned.size(), 0U).ok());
     Counters counters;
 
-    ASSERT_TRUE(scan::posting(query, store, make_posting(owned, {}, {}, {}, 0.0F), seen, counters,
-                              out)
-                    .ok());
+    ASSERT_TRUE(
+        scan::posting(query, store, make_posting(owned, {}, {}, {}, 0.0F), seen, counters, out)
+            .ok());
 
     std::vector<Result> results(owned.size());
     const auto written_or = out.sorted(results);
@@ -792,15 +790,14 @@ TEST(ScanPosting, RowSharedAcrossPostingsIsScoredOncePerQuery) {
     ASSERT_TRUE(out.reset(4U, 0U).ok());
     Counters counters;
 
-    ASSERT_TRUE(
-        scan::posting(query, store, make_posting(first_owned, {}, {}, {}, 0.0F), seen, counters,
-                      out)
-            .ok());
-    ASSERT_TRUE(scan::posting(query, store,
-                              make_posting(second_owned, second_overlap, second_distances, {},
-                                           0.0F),
-                              seen, counters, out)
+    ASSERT_TRUE(scan::posting(query, store, make_posting(first_owned, {}, {}, {}, 0.0F), seen,
+                              counters, out)
                     .ok());
+    ASSERT_TRUE(
+        scan::posting(query, store,
+                      make_posting(second_owned, second_overlap, second_distances, {}, 0.0F), seen,
+                      counters, out)
+            .ok());
 
     EXPECT_EQ(counters.scan_distances, 3U) << "rows 1, 2, 3 scored once each across two postings";
     EXPECT_EQ(counters.postings_scanned, 2U);
@@ -828,9 +825,9 @@ TEST(ScanPosting, OwnedRowsAlreadySeenAreNotRescored) {
     ASSERT_TRUE(out.reset(2U, 0U).ok());
     Counters counters;
 
-    ASSERT_TRUE(scan::posting(query, store, make_posting(owned, {}, {}, {}, 0.0F), seen, counters,
-                              out)
-                    .ok());
+    ASSERT_TRUE(
+        scan::posting(query, store, make_posting(owned, {}, {}, {}, 0.0F), seen, counters, out)
+            .ok());
 
     EXPECT_EQ(counters.scan_distances, 2U) << "the repeated row must be scored once";
     EXPECT_EQ(out.candidate_count(), 2U);
@@ -859,10 +856,10 @@ TEST(ScanPosting, RequiresASeenSetSizedForTheStore) {
     ASSERT_TRUE(out.reset(1U, 0U).ok());
     Counters counters;
 
-    EXPECT_EQ(scan::posting(query, store, make_posting(owned, {}, {}, {}, 0.0F), seen, counters,
-                            out)
-                  .code(),
-              StatusCode::failed_precondition);
+    EXPECT_EQ(
+        scan::posting(query, store, make_posting(owned, {}, {}, {}, 0.0F), seen, counters, out)
+            .code(),
+        StatusCode::failed_precondition);
 }
 
 TEST(ScanPosting, RejectsMalformedPostingsAndQueries) {
@@ -875,10 +872,10 @@ TEST(ScanPosting, RejectsMalformedPostingsAndQueries) {
     Counters counters;
 
     const std::vector<RowId> beyond = {9U};
-    EXPECT_EQ(scan::posting(query, store, make_posting(beyond, {}, {}, {}, 0.0F), seen, counters,
-                            out)
-                  .code(),
-              StatusCode::corrupt_data);
+    EXPECT_EQ(
+        scan::posting(query, store, make_posting(beyond, {}, {}, {}, 0.0F), seen, counters, out)
+            .code(),
+        StatusCode::corrupt_data);
 
     const std::vector<std::uint8_t> short_query(kStride - 1U, std::uint8_t{0});
     const std::vector<RowId> owned = {0U};
@@ -975,16 +972,15 @@ TEST(ScanPosting, OutputIsIdenticalAtOneTwoFourAndSixteenThreads) {
                 TopKDouble out;
                 ASSERT_TRUE(out.reset(10U, 0U).ok());
                 Counters counters;
-                ASSERT_TRUE(scan::posting(queries[q], store,
-                                          make_posting(owned, {}, {}, {}, 0.0F), seen, counters,
-                                          out)
+                ASSERT_TRUE(scan::posting(queries[q], store, make_posting(owned, {}, {}, {}, 0.0F),
+                                          seen, counters, out)
                                 .ok());
                 std::vector<Result> top(10U);
                 const auto written_or = out.sorted(top);
                 ASSERT_TRUE(written_or.ok());
                 top.resize(written_or.value());
                 results[q] = std::move(top);
-                    }
+            }
         };
 
         if (thread_count == 1U) {
@@ -1009,5 +1005,5 @@ TEST(ScanPosting, OutputIsIdenticalAtOneTwoFourAndSixteenThreads) {
     }
 }
 
-}
-}
+} // namespace
+} // namespace vdb

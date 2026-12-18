@@ -132,10 +132,9 @@ class BenchStore final : public vdb::VectorStore {
         return vdb::VectorView(data_).subspan(static_cast<std::size_t>(row) * kStride, kStride);
     }
     vdb::StatusOr<vdb::VectorBlock> block(vdb::RowId first, std::size_t count) const override {
-        return vdb::VectorBlock{
-            vdb::VectorView(data_).subspan(static_cast<std::size_t>(first) * kStride,
-                                           count * kStride),
-            count, kDim, kStride};
+        return vdb::VectorBlock{vdb::VectorView(data_).subspan(
+                                    static_cast<std::size_t>(first) * kStride, count * kStride),
+                                count, kDim, kStride};
     }
     vdb::StatusOr<vdb::VecId> id(vdb::RowId row) const override {
         return static_cast<vdb::VecId>(row);
@@ -224,8 +223,7 @@ void run_scan(benchmark::State& state, RowOrder order) {
         vdb::Status reset_status = top.reset(10U, 0U);
         benchmark::DoNotOptimize(reset_status);
         vdb::Counters call_counters;
-        vdb::Status status =
-            vdb::scan::posting(query, store, posting, seen, call_counters, top);
+        vdb::Status status = vdb::scan::posting(query, store, posting, seen, call_counters, top);
         benchmark::DoNotOptimize(status);
         benchmark::ClobberMemory();
     }
@@ -244,4 +242,4 @@ void BM_scan_posting_permuted(benchmark::State& state) {
 }
 BENCHMARK(BM_scan_posting_permuted)->Arg(300)->Arg(4096);
 
-}
+} // namespace

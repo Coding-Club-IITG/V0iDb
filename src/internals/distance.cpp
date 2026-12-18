@@ -38,8 +38,7 @@ template <typename T> [[nodiscard]] T combine(const T (&a)[kAccumulators]) noexc
     return combine(accumulator);
 }
 
-[[nodiscard]] double inner_product(const float* x, const float* y,
-                                   std::uint32_t stride) noexcept {
+[[nodiscard]] double inner_product(const float* x, const float* y, std::uint32_t stride) noexcept {
     double accumulator[kAccumulators] = {};
     for (std::uint32_t i = 0; i < stride; i += kAccumulators) {
         for (std::uint32_t j = 0; j < kAccumulators; ++j) {
@@ -53,8 +52,7 @@ template <typename T> [[nodiscard]] T combine(const T (&a)[kAccumulators]) noexc
     return inner_product(row, row, stride);
 }
 
-[[nodiscard]] std::int32_t squared_norm_u8(const std::uint8_t* row,
-                                           std::uint32_t stride) noexcept {
+[[nodiscard]] std::int32_t squared_norm_u8(const std::uint8_t* row, std::uint32_t stride) noexcept {
     std::int32_t accumulator = 0;
     for (std::uint32_t i = 0; i < stride; ++i) {
         const auto value = static_cast<std::int32_t>(row[i]);
@@ -152,7 +150,7 @@ void many_to_many_f32(const float* vectors, std::size_t vector_rows, const doubl
     }
 }
 
-}
+} // namespace
 
 Status l2_one_to_many(VectorView query, VectorBlock base, std::span<ScanDistance> out,
                       Counters& counters) {
@@ -247,4 +245,4 @@ Status l2_many_to_many(CentroidBlock vectors, CentroidBlock centroids,
     return {};
 }
 
-}
+} // namespace vdb::distance
