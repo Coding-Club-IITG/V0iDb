@@ -1,6 +1,6 @@
 
+#include "internals/distance_ref.hpp"
 #include "internals/scan.h"
-
 #include "vdb/counters.hpp"
 #include "vdb/distance.hpp"
 #include "vdb/status.hpp"
@@ -147,25 +147,12 @@ constexpr float kRefKernelRelativeTolerance = 1.0e-6F;
 constexpr float kExpandedDirectRelativeTolerance = 1.0e-5F;
 
 [[nodiscard]] ScanDistance l2_ref(VectorView a, VectorView b) {
-    std::int64_t accumulator = 0;
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        const int left = static_cast<int>(a[i]);
-        const int right = static_cast<int>(b[i]);
-        const int difference = left > right ? left - right : right - left;
-        const auto widened = static_cast<std::int64_t>(difference);
-        accumulator += widened * widened;
-    }
-    return static_cast<ScanDistance>(accumulator);
+    return distance_ref::l2_sq_u8(a, b, static_cast<std::uint32_t>(a.size()));
 }
 
 [[nodiscard]] CentroidDistance l2_ref(VectorView q, std::span<const float> centroid,
                                       std::uint32_t dim) {
-    float accumulator = 0.0F;
-    for (std::uint32_t i = 0; i < dim; ++i) {
-        const float difference = static_cast<float>(q[i]) - centroid[i];
-        accumulator += difference * difference;
-    }
-    return accumulator;
+    return distance_ref::l2_sq_u8_f32(q, centroid, dim);
 }
 
 template <typename T>
@@ -532,6 +519,9 @@ TEST(DistanceManyToMany, FloatAgainstFloatMatchesExpandedReference) {
             expect_close(out[(v * kCentroids) + c],
                          l2_ref_expanded(vectors.row(v), centroids.row(c), kStride),
                          kRefKernelRelativeTolerance, "CB x CB vs expanded reference");
+            expect_close(out[(v * kCentroids) + c],
+                         distance_ref::l2_sq_f32(vectors.row(v), centroids.row(c), kStride),
+                         kExpandedDirectRelativeTolerance, "CB x CB vs direct reference");
         }
     }
 }
@@ -940,6 +930,62 @@ TEST(ScanPosting, RadiusPruningDoesNotSkipWhenTheBudgetReaches) {
     EXPECT_EQ(counters.scan_distances, owned.size());
     EXPECT_EQ(counters.boundary_misses, 0U);
     EXPECT_EQ(counters.boundary_checks, 1U);
+}
+
+TEST(ScanPosting, OverlapRowOutsideOwnedRadiusIsNotPruned) {
+    VectorStoreDouble store(1U, 32U);
+    const std::vector<std::uint8_t> owned_vector = {1U};
+    const std::vector<std::uint8_t> overlap_vector = {10U};
+    store.add_row(owned_vector, 100U);
+    store.add_row(overlap_vector, 101U);
+
+    std::vector<std::uint8_t> query(32U, 0U);
+    query[0] = 10U;
+    const std::vector<RowId> owned = {0U};
+    const std::vector<RowId> overlap = {1U};
+    const std::vector<CentroidDistance> overlap_distances = {100.0F};
+    const std::vector<float> centroid = {0.0F};
+
+    scan::SeenSet seen;
+    seen.reset(static_cast<std::size_t>(store.size()));
+    TopKDouble out;
+    ASSERT_TRUE(out.reset(1U, 0U).ok());
+    Counters counters;
+    scan::Options options;
+    options.distance_budget = 4;
+
+    ASSERT_TRUE(scan::posting(query, store,
+                              make_posting(owned, overlap, overlap_distances, centroid, 1.0F), seen,
+                              counters, out, options)
+                    .ok());
+    std::vector<Result> results(1U);
+    const auto written_or = out.sorted(results);
+    ASSERT_TRUE(written_or.ok());
+    ASSERT_EQ(written_or.value(), 1U);
+    EXPECT_EQ(results[0].id, 101U);
+    EXPECT_EQ(results[0].distance, 0);
+    EXPECT_FALSE(seen.contains(0U));
+    EXPECT_TRUE(seen.contains(1U));
+}
+
+TEST(ScanPosting, ShortCentroidSpanIsRejected) {
+    VectorStoreDouble store(2U, 32U);
+    const std::vector<std::uint8_t> row = {1U, 2U};
+    store.add_row(row, 100U);
+    const std::vector<std::uint8_t> query(32U, 0U);
+    const std::vector<RowId> owned = {0U};
+    const std::vector<float> centroid = {0.0F};
+
+    scan::SeenSet seen;
+    seen.reset(static_cast<std::size_t>(store.size()));
+    TopKDouble out;
+    ASSERT_TRUE(out.reset(1U, 0U).ok());
+    Counters counters;
+
+    EXPECT_EQ(scan::posting(query, store, make_posting(owned, {}, {}, centroid, 0.0F), seen,
+                            counters, out)
+                  .code(),
+              StatusCode::invalid_argument);
 }
 
 TEST(ScanPosting, OutputIsIdenticalAtOneTwoFourAndSixteenThreads) {

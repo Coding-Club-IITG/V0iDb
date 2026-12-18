@@ -44,8 +44,21 @@ add_library(vdb_internals STATIC
     src/internals/platform/platform_posix.cpp
     src/internals/platform/platform_win32.cpp
     src/internals/distance.cpp
+    src/internals/distance_ref.cpp
     src/internals/scan.cpp
 )
+
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set_property(SOURCE src/internals/distance_ref.cpp
+                 APPEND PROPERTY COMPILE_OPTIONS -fno-tree-vectorize)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set_property(SOURCE src/internals/distance_ref.cpp
+                 APPEND PROPERTY COMPILE_OPTIONS -fno-vectorize -fno-slp-vectorize)
+elseif(MSVC)
+    set_property(SOURCE src/internals/distance_ref.cpp
+                 APPEND PROPERTY COMPILE_OPTIONS /Qvec-)
+endif()
+
 add_library(vdb::internals ALIAS vdb_internals)
 target_include_directories(vdb_internals PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(vdb_internals PUBLIC vdb_contracts vdb_sanitizers PRIVATE vdb_build_options)
@@ -63,7 +76,7 @@ if(VDB_VECTORISATION_REPORT)
         set(vdb_vec_report_flags "")
     endif()
     if(vdb_vec_report_flags)
-        set_property(SOURCE src/internals/distance.cpp
+        set_property(SOURCE src/internals/distance.cpp src/internals/scan.cpp
                      APPEND PROPERTY COMPILE_OPTIONS ${vdb_vec_report_flags})
     endif()
 endif()

@@ -36,16 +36,26 @@ jobs:
         run: python python/gen_fixtures.py --check
       - name: Configure Windows
         if: runner.os == 'Windows'
-        run: cmake --preset ${{ matrix.preset }}
+        run: cmake --preset ${{ matrix.preset }} -DVDB_VECTORISATION_REPORT=ON
       - name: Build Windows
         if: runner.os == 'Windows'
         run: cmake --build --preset ${{ matrix.preset }} --parallel
+      - name: Check MSVC vectorisation
+        if: runner.os == 'Windows'
+        run: cmake --build --preset windows-msvc --config Release --target vdb_internals --parallel
       - name: Test Windows
         if: runner.os == 'Windows'
         run: ctest --preset ${{ matrix.preset }}
       - name: Configure Linux
         if: runner.os == 'Linux'
-        run: nix-shell --run 'cmake --preset ${{ matrix.preset }}'
+        run: |
+          if [ "${{ matrix.preset }}" = "release" ]; then
+            nix-shell --run 'cmake --preset release -DVDB_VECTORISATION_REPORT=ON'
+          elif [ "${{ matrix.preset }}" = "linux-clang" ]; then
+            nix-shell --run 'cmake --preset linux-clang -DCMAKE_BUILD_TYPE=Release -DVDB_VECTORISATION_REPORT=ON'
+          else
+            nix-shell --run 'cmake --preset ${{ matrix.preset }}'
+          fi
       - name: Check formatting
         if: matrix.preset == 'release'
         run: nix-shell --run 'cmake --build --preset release --target format-check'

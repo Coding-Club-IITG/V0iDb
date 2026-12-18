@@ -5,6 +5,13 @@
 #include <cassert>
 #include <cstdint>
 #include <vector>
+#if defined(_MSC_VER)
+#define VDB_RESTRICT __restrict
+#elif defined(__GNUC__) || defined(__clang__)
+#define VDB_RESTRICT __restrict__
+#else
+#define VDB_RESTRICT
+#endif
 
 namespace vdb::distance {
 namespace {
@@ -26,21 +33,51 @@ template <typename T> [[nodiscard]] T combine(const T (&a)[kAccumulators]) noexc
     return accumulator;
 }
 
-[[nodiscard]] CentroidDistance l2_single_f32(const std::uint8_t* q, const float* c,
+// [[nodiscard]] CentroidDistance l2_single_f32(const std::uint8_t* q, const float* c,
+//                                              std::uint32_t stride) noexcept {
+//     float accumulator[kAccumulators] = {};
+//     for (std::uint32_t i = 0; i < stride; i += kAccumulators) {
+//         for (std::uint32_t j = 0; j < kAccumulators; ++j) {
+//             const float difference = static_cast<float>(q[i + j]) - c[i + j];
+//             accumulator[j] += difference * difference;
+//         }
+//     }
+//     return combine(accumulator);
+// }
+
+// [[nodiscard]] double inner_product(const float* x, const float* y, std::uint32_t stride) noexcept
+// {
+//     double accumulator[kAccumulators] = {};
+//     for (std::uint32_t i = 0; i < stride; i += kAccumulators) {
+//         for (std::uint32_t j = 0; j < kAccumulators; ++j) {
+//             accumulator[j] += static_cast<double>(x[i + j]) * static_cast<double>(y[i + j]);
+//         }
+//     }
+//     return combine(accumulator);
+// }
+[[nodiscard]] CentroidDistance l2_single_f32(const std::uint8_t* VDB_RESTRICT q,
+                                             const float* VDB_RESTRICT c,
                                              std::uint32_t stride) noexcept {
-    float accumulator[kAccumulators] = {};
-    for (std::uint32_t i = 0; i < stride; i += kAccumulators) {
+    alignas(32) float accumulator[kAccumulators] = {};
+    const std::uint32_t count = stride & ~(kAccumulators - 1U);
+    for (std::uint32_t i = 0; i < count; i += kAccumulators) {
+        alignas(32) float qf[kAccumulators];
         for (std::uint32_t j = 0; j < kAccumulators; ++j) {
-            const float difference = static_cast<float>(q[i + j]) - c[i + j];
+            qf[j] = static_cast<float>(q[i + j]);
+        }
+        for (std::uint32_t j = 0; j < kAccumulators; ++j) {
+            const float difference = qf[j] - c[i + j];
             accumulator[j] += difference * difference;
         }
     }
     return combine(accumulator);
 }
 
-[[nodiscard]] double inner_product(const float* x, const float* y, std::uint32_t stride) noexcept {
-    double accumulator[kAccumulators] = {};
-    for (std::uint32_t i = 0; i < stride; i += kAccumulators) {
+[[nodiscard]] double inner_product(const float* VDB_RESTRICT x, const float* VDB_RESTRICT y,
+                                   std::uint32_t stride) noexcept {
+    alignas(32) double accumulator[kAccumulators] = {};
+    const std::uint32_t count = stride & ~(kAccumulators - 1U);
+    for (std::uint32_t i = 0; i < count; i += kAccumulators) {
         for (std::uint32_t j = 0; j < kAccumulators; ++j) {
             accumulator[j] += static_cast<double>(x[i + j]) * static_cast<double>(y[i + j]);
         }

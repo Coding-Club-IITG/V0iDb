@@ -93,6 +93,10 @@ Status posting(VectorView query, const VectorStore& store, const PostingView& po
     if (query.size() != store.stride()) {
         return Status(StatusCode::invalid_argument, "Query length must equal store stride");
     }
+    if (!posting.centroid.empty() && posting.centroid.size() < store.dimension()) {
+        return Status(StatusCode::invalid_argument,
+                      "Posting centroid length must be at least store dimension");
+    }
     if (posting.overlap_rows.size() != posting.overlap_distances.size()) {
         return Status(StatusCode::invalid_argument,
                       "Posting overlap rows and distances must have equal length");
@@ -102,26 +106,34 @@ Status posting(VectorView query, const VectorStore& store, const PostingView& po
                       "SeenSet must be reset to at least the store row count");
     }
 
+    bool prune_owned = false;
     if (options.distance_budget > 0 && !posting.centroid.empty()) {
         const CentroidDistance centroid_squared =
             centroid_distance(query, posting.centroid, store.dimension());
-        const double centroid_distance = std::sqrt(static_cast<double>(centroid_squared));
-        const double closest = centroid_distance - static_cast<double>(posting.radius);
+        const double centroid_dist = std::sqrt(static_cast<double>(centroid_squared));
+        const double closest = centroid_dist - static_cast<double>(posting.radius);
         if (closest > 0.0) {
             const double budget = std::sqrt(static_cast<double>(options.distance_budget));
             if (closest > budget) {
-                ++counters.boundary_misses;
-                return {};
+                prune_owned = true;
             }
         }
         ++counters.boundary_checks;
     }
 
-    if (Status status = scan_rows(posting.owned, "Posting owned row is outside the store", query,
-                                  store, seen, counters, out);
-        !status.ok()) {
-        return status;
+    if (prune_owned && posting.overlap_rows.empty()) {
+        ++counters.boundary_misses;
+        return {};
     }
+
+    if (!prune_owned) {
+        if (Status status = scan_rows(posting.owned, "Posting owned row is outside the store",
+                                      query, store, seen, counters, out);
+            !status.ok()) {
+            return status;
+        }
+    }
+
     if (Status status = scan_rows(posting.overlap_rows, "Posting overlap row is outside the store",
                                   query, store, seen, counters, out);
         !status.ok()) {
