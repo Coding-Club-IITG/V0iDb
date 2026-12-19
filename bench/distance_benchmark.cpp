@@ -19,9 +19,13 @@ namespace {
 constexpr std::uint32_t kDim = 128U;
 constexpr std::uint32_t kStride = 128U;
 
-std::vector<std::uint8_t> random_bytes(std::size_t count, std::uint32_t seed) {
+struct Seed {
+    std::uint32_t value;
+};
+
+std::vector<std::uint8_t> random_bytes(std::size_t count, Seed seed) {
     std::vector<std::uint8_t> data(count);
-    std::mt19937 random(seed);
+    std::mt19937 random(seed.value);
     std::uniform_int_distribution<int> byte(0, 255);
     for (std::uint8_t& value : data) {
         value = static_cast<std::uint8_t>(byte(random));
@@ -29,9 +33,9 @@ std::vector<std::uint8_t> random_bytes(std::size_t count, std::uint32_t seed) {
     return data;
 }
 
-std::vector<float> random_floats(std::size_t count, std::uint32_t seed) {
+std::vector<float> random_floats(std::size_t count, Seed seed) {
     std::vector<float> data(count);
-    std::mt19937 random(seed);
+    std::mt19937 random(seed.value);
     std::uniform_real_distribution<float> value(0.0F, 255.0F);
     for (float& slot : data) {
         slot = value(random);
@@ -53,8 +57,8 @@ void run_kernel(benchmark::State& state, std::vector<Out>& out, Call call) {
 
 void BM_l2_one_to_many_u8(benchmark::State& state) {
     const auto rows = static_cast<std::size_t>(state.range(0));
-    const std::vector<std::uint8_t> base = random_bytes(rows * kStride, 1U);
-    const std::vector<std::uint8_t> query = random_bytes(kStride, 2U);
+    const std::vector<std::uint8_t> base = random_bytes(rows * kStride, Seed{1U});
+    const std::vector<std::uint8_t> query = random_bytes(kStride, Seed{2U});
     const vdb::VectorBlock block{base, rows, kDim, kStride};
     std::vector<vdb::ScanDistance> out(rows, 0);
     vdb::Counters counters;
@@ -70,8 +74,8 @@ BENCHMARK(BM_l2_one_to_many_u8)->Arg(256)->Arg(4096)->Arg(65536)->Arg(262144);
 
 void BM_l2_one_to_many_f32(benchmark::State& state) {
     const auto rows = static_cast<std::size_t>(state.range(0));
-    const std::vector<float> centroids = random_floats(rows * kStride, 3U);
-    const std::vector<std::uint8_t> query = random_bytes(kStride, 4U);
+    const std::vector<float> centroids = random_floats(rows * kStride, Seed{3U});
+    const std::vector<std::uint8_t> query = random_bytes(kStride, Seed{4U});
     const vdb::CentroidBlock block{centroids, rows, kDim, kStride};
     std::vector<vdb::CentroidDistance> out(rows, 0.0F);
     vdb::Counters counters;
@@ -86,8 +90,8 @@ BENCHMARK(BM_l2_one_to_many_f32)->Arg(256)->Arg(4096)->Arg(65536);
 void BM_l2_many_to_many_u8_f32(benchmark::State& state) {
     const auto vectors = static_cast<std::size_t>(state.range(0));
     const auto centroids = static_cast<std::size_t>(state.range(1));
-    const std::vector<std::uint8_t> vector_data = random_bytes(vectors * kStride, 5U);
-    const std::vector<float> centroid_data = random_floats(centroids * kStride, 6U);
+    const std::vector<std::uint8_t> vector_data = random_bytes(vectors * kStride, Seed{5U});
+    const std::vector<float> centroid_data = random_floats(centroids * kStride, Seed{6U});
     const vdb::VectorBlock vector_block{vector_data, vectors, kDim, kStride};
     const vdb::CentroidBlock centroid_block{centroid_data, centroids, kDim, kStride};
     std::vector<vdb::CentroidDistance> out(vectors * centroids, 0.0F);
@@ -104,8 +108,8 @@ BENCHMARK(BM_l2_many_to_many_u8_f32)->Args({4096, 16})->Args({4096, 256});
 void BM_l2_many_to_many_f32_f32(benchmark::State& state) {
     const auto vectors = static_cast<std::size_t>(state.range(0));
     const auto centroids = static_cast<std::size_t>(state.range(1));
-    const std::vector<float> vector_data = random_floats(vectors * kStride, 7U);
-    const std::vector<float> centroid_data = random_floats(centroids * kStride, 8U);
+    const std::vector<float> vector_data = random_floats(vectors * kStride, Seed{7U});
+    const std::vector<float> centroid_data = random_floats(centroids * kStride, Seed{8U});
     const vdb::CentroidBlock vector_block{vector_data, vectors, kDim, kStride};
     const vdb::CentroidBlock centroid_block{centroid_data, centroids, kDim, kStride};
     std::vector<vdb::CentroidDistance> out(vectors * centroids, 0.0F);
@@ -122,7 +126,7 @@ BENCHMARK(BM_l2_many_to_many_f32_f32)->Args({4096, 16})->Args({4096, 256});
 class BenchStore final : public vdb::VectorStore {
   public:
     BenchStore(std::size_t rows, std::uint32_t seed)
-        : data_(random_bytes(rows * kStride, seed)), rows_(rows) {}
+        : data_(random_bytes(rows * kStride, Seed{seed})), rows_(rows) {}
 
     std::uint64_t size() const noexcept override { return rows_; }
     std::uint32_t dimension() const noexcept override { return kDim; }
@@ -190,7 +194,7 @@ void run_scan(benchmark::State& state, RowOrder order) {
     constexpr std::size_t kStoreRows = 262144U; // 32 MiB, past L3
     const auto owned_count = static_cast<std::size_t>(state.range(0));
     const BenchStore store(kStoreRows, 9U);
-    const std::vector<std::uint8_t> query = random_bytes(kStride, 10U);
+    const std::vector<std::uint8_t> query = random_bytes(kStride, Seed{10U});
 
     std::vector<vdb::RowId> owned(owned_count);
     if (order == RowOrder::Contiguous) {

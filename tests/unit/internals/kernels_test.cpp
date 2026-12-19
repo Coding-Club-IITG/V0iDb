@@ -22,6 +22,7 @@
 
 namespace vdb {
 namespace {
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters) -- test helper; call sites are explicit
 std::vector<std::uint8_t> padded_query(std::uint32_t dimension, std::uint32_t stride,
                                        std::mt19937& random) {
     std::vector<std::uint8_t> query(stride, std::uint8_t{0});
@@ -34,6 +35,7 @@ std::vector<std::uint8_t> padded_query(std::uint32_t dimension, std::uint32_t st
 
 class VectorStoreDouble final : public VectorStore {
   public:
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) -- test helper; call sites are explicit
     VectorStoreDouble(std::uint32_t dimension, std::uint32_t stride)
         : dimension_(dimension), stride_(stride) {}
 
@@ -87,6 +89,7 @@ class VectorStoreDouble final : public VectorStore {
 
 class TopKDouble final : public TopK {
   public:
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) -- test helper; call sites are explicit
     Status reset(std::size_t k, std::size_t max_candidates) override {
         if (k == 0U) {
             return Status(StatusCode::invalid_argument, "TopK requires k > 0");
@@ -185,6 +188,7 @@ constexpr std::uint32_t pad_to_multiple(std::uint32_t dimension) {
     return ((dimension + dimension_multiple - 1U) / dimension_multiple) * dimension_multiple;
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters) -- test helper; call sites are explicit
 void expect_close(float actual, float expected, float relative_tolerance, const char* context) {
     const float magnitude = std::fabs(expected);
     const float allowed = std::max(relative_tolerance * magnitude, 1.0e-4F);
@@ -193,6 +197,7 @@ void expect_close(float actual, float expected, float relative_tolerance, const 
 
 class PaddedRows {
   public:
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) -- test helper; call sites are explicit
     PaddedRows(std::size_t rows, std::uint32_t dimension, std::uint32_t stride)
         : rows_(rows), dimension_(dimension), stride_(stride),
           storage_(rows * static_cast<std::size_t>(stride), std::uint8_t{0}) {}
@@ -227,6 +232,7 @@ class PaddedRows {
 
 class PaddedFloatRows {
   public:
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) -- test helper; call sites are explicit
     PaddedFloatRows(std::size_t rows, std::uint32_t dimension, std::uint32_t stride)
         : rows_(rows), dimension_(dimension), stride_(stride),
           storage_(rows * static_cast<std::size_t>(stride), 0.0F) {}
@@ -673,6 +679,7 @@ TEST(DistanceReference, IntegerReferenceFormulationIsEquivalentForEveryBytePair)
 constexpr std::uint32_t kDim = 128U;
 constexpr std::uint32_t kStride = 128U;
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters) -- test helper; call sites are explicit
 VectorStoreDouble make_store(std::size_t rows, std::uint32_t seed) {
     VectorStoreDouble store(kDim, kStride);
     std::mt19937 random(seed);
@@ -937,7 +944,7 @@ TEST(ScanPosting, RadiusPruningSkipsThePostingWithoutTouchingAnyVector) {
     scan::Options options;
     options.distance_budget = 1000;
     ASSERT_TRUE(scan::posting(query, store, make_posting(owned, {}, {}, centroid, 1.0F), seen,
-                              counters, options.distance_budget == 0 ? out : out, options)
+                              counters, out, options)
                     .ok());
 
     EXPECT_EQ(counters.scan_distances, 0U) << "pruned posting must score nothing";
