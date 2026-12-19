@@ -62,6 +62,8 @@ endif()
 add_library(vdb::internals ALIAS vdb_internals)
 target_include_directories(vdb_internals PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(vdb_internals PUBLIC vdb_contracts vdb_sanitizers PRIVATE vdb_build_options)
+# Report flags are compiler specific (GCC's are unknown to clang-tidy), so enable this only in a
+# dedicated build tree, never in the tree whose compile_commands.json feeds the tidy target.
 option(VDB_VECTORISATION_REPORT "Emit per-loop vectorisation reports for the kernels" OFF)
 if(VDB_VECTORISATION_REPORT)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")

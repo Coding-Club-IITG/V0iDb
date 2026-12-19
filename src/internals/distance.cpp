@@ -13,6 +13,10 @@
 #define VDB_RESTRICT
 #endif
 
+// Loops preceded by `// VDB_HOT_LOOP [compiler...]` must be vectorised; CI fails when the
+// compiler's vectorisation report (VDB_VECTORISATION_REPORT=ON) says otherwise. With no compiler
+// list the loop is checked on every compiler; otherwise only on the listed ones (gcc, clang,
+// msvc). See python/check_vectorisation.py.
 namespace vdb::distance {
 namespace {
 constexpr std::uint32_t kAccumulators = 8U;
@@ -25,6 +29,7 @@ template <typename T> [[nodiscard]] T combine(const T (&a)[kAccumulators]) noexc
 [[nodiscard]] ScanDistance l2_single_u8(const std::uint8_t* a, const std::uint8_t* b,
                                         std::uint32_t stride) noexcept {
     std::int32_t accumulator = 0;
+    // VDB_HOT_LOOP
     for (std::uint32_t i = 0; i < stride; ++i) {
         const std::int32_t difference =
             static_cast<std::int32_t>(a[i]) - static_cast<std::int32_t>(b[i]);
@@ -60,6 +65,7 @@ template <typename T> [[nodiscard]] T combine(const T (&a)[kAccumulators]) noexc
                                              std::uint32_t stride) noexcept {
     alignas(32) float accumulator[kAccumulators] = {};
     const std::uint32_t count = stride & ~(kAccumulators - 1U);
+    // VDB_HOT_LOOP gcc
     for (std::uint32_t i = 0; i < count; i += kAccumulators) {
         alignas(32) float qf[kAccumulators];
         for (std::uint32_t j = 0; j < kAccumulators; ++j) {
@@ -77,6 +83,7 @@ template <typename T> [[nodiscard]] T combine(const T (&a)[kAccumulators]) noexc
                                    std::uint32_t stride) noexcept {
     alignas(32) double accumulator[kAccumulators] = {};
     const std::uint32_t count = stride & ~(kAccumulators - 1U);
+    // VDB_HOT_LOOP gcc
     for (std::uint32_t i = 0; i < count; i += kAccumulators) {
         for (std::uint32_t j = 0; j < kAccumulators; ++j) {
             accumulator[j] += static_cast<double>(x[i + j]) * static_cast<double>(y[i + j]);
@@ -91,6 +98,7 @@ template <typename T> [[nodiscard]] T combine(const T (&a)[kAccumulators]) noexc
 
 [[nodiscard]] std::int32_t squared_norm_u8(const std::uint8_t* row, std::uint32_t stride) noexcept {
     std::int32_t accumulator = 0;
+    // VDB_HOT_LOOP
     for (std::uint32_t i = 0; i < stride; ++i) {
         const auto value = static_cast<std::int32_t>(row[i]);
         accumulator += value * value;
@@ -247,6 +255,7 @@ Status l2_many_to_many(VectorBlock vectors, CentroidBlock centroids,
         for (std::size_t row = 0; row < count; ++row) {
             const std::uint8_t* source = data + ((base + row) * vectors.stride);
             float* target = staged.data() + (row * vectors.stride);
+            // VDB_HOT_LOOP
             for (std::uint32_t lane = 0; lane < vectors.stride; ++lane) {
                 target[lane] = static_cast<float>(source[lane]);
             }

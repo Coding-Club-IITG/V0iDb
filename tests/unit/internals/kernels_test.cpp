@@ -505,6 +505,40 @@ TEST(DistanceManyToMany, Uint8AgainstFloatMatchesExpandedReference) {
     }
 }
 
+// Exercises more than one 256-row vector tile with a ragged final tile, using a stride that is
+// large enough to catch indexing errors in the staged rows.
+TEST(DistanceManyToMany, MultipleVectorTilesMatchExpandedReference) {
+    std::mt19937 random(20261230U);
+    constexpr std::uint32_t kStride = 1024U;
+    constexpr std::size_t kVectors = 300U;
+    constexpr std::size_t kCentroids = 37U;
+
+    PaddedRows bytes(kVectors, kStride, kStride);
+    bytes.fill_random(random);
+    PaddedFloatRows floats(kVectors, kStride, kStride);
+    floats.fill_random(random);
+    PaddedFloatRows centroids(kCentroids, kStride, kStride);
+    centroids.fill_random(random);
+
+    std::vector<CentroidDistance> byte_out(kVectors * kCentroids, -1.0F);
+    std::vector<CentroidDistance> float_out(kVectors * kCentroids, -1.0F);
+    Counters counters;
+    ASSERT_TRUE(distance::l2_many_to_many(bytes.view(), centroids.view(), byte_out, counters).ok());
+    ASSERT_TRUE(
+        distance::l2_many_to_many(floats.view(), centroids.view(), float_out, counters).ok());
+
+    for (std::size_t v = 0; v < kVectors; ++v) {
+        for (std::size_t c = 0; c < kCentroids; ++c) {
+            const std::size_t index = (v * kCentroids) + c;
+            expect_close(byte_out[index], l2_ref_expanded(bytes.row(v), centroids.row(c), kStride),
+                         kRefKernelRelativeTolerance, "uint8 many_to_many across tiles");
+            expect_close(float_out[index],
+                         l2_ref_expanded(floats.row(v), centroids.row(c), kStride),
+                         kRefKernelRelativeTolerance, "float many_to_many across tiles");
+        }
+    }
+}
+
 TEST(DistanceManyToMany, FloatAgainstFloatMatchesExpandedReference) {
     std::mt19937 random(20261220U);
     constexpr std::uint32_t kStride = 128U;

@@ -36,13 +36,21 @@ jobs:
         run: python python/gen_fixtures.py --check
       - name: Configure Windows
         if: runner.os == 'Windows'
-        run: cmake --preset ${{ matrix.preset }} -DVDB_VECTORISATION_REPORT=ON
+        run: cmake --preset ${{ matrix.preset }}
       - name: Build Windows
         if: runner.os == 'Windows'
         run: cmake --build --preset ${{ matrix.preset }} --parallel
-      - name: Check MSVC vectorisation
+      # The vectorisation report lives in its own build tree so that report-only compiler flags
+      # never reach the compile database used by clang-tidy.
+      - name: Build MSVC vectorisation report
         if: runner.os == 'Windows'
-        run: cmake --build --preset windows-msvc --config Release --target vdb_internals --parallel
+        run: |
+          cmake -S . -B build/vec-report -A x64 -DVDB_SANITIZER=none -DBUILD_TESTING=OFF -DVDB_VECTORISATION_REPORT=ON
+          cmake --build build/vec-report --config Release --target vdb_internals --parallel 2>&1 | Tee-Object -FilePath build/vec-report.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check hot loops are vectorised (MSVC)
+        if: runner.os == 'Windows'
+        run: python python/check_vectorisation.py --compiler msvc --log build/vec-report.log --source src/internals/distance.cpp
       - name: Test Windows
         if: runner.os == 'Windows'
         run: ctest --preset ${{ matrix.preset }}
@@ -50,9 +58,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           if [ "${{ matrix.preset }}" = "release" ]; then
-            nix-shell --run 'cmake --preset release -DVDB_VECTORISATION_REPORT=ON'
+            nix-shell --run 'cmake --preset release'
           elif [ "${{ matrix.preset }}" = "linux-clang" ]; then
-            nix-shell --run 'cmake --preset linux-clang -DCMAKE_BUILD_TYPE=Release -DVDB_VECTORISATION_REPORT=ON'
+            nix-shell --run 'cmake --preset linux-clang -DCMAKE_BUILD_TYPE=Release'
           else
             nix-shell --run 'cmake --preset ${{ matrix.preset }}'
           fi
@@ -68,6 +76,17 @@ jobs:
       - name: Static analysis
         if: matrix.preset == 'release'
         run: nix-shell --run 'cmake --build --preset release --target tidy'
+      - name: Build vectorisation report
+        if: matrix.preset == 'release' || matrix.preset == 'linux-clang'
+        env:
+          VEC_CXX: ${{ matrix.preset == 'release' && 'g++' || 'clang++' }}
+        run: |
+          nix-shell --run "set -o pipefail
+          cmake -S . -B build/vec-report -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=$VEC_CXX -DVDB_SANITIZER=none -DBUILD_TESTING=OFF -DVDB_VECTORISATION_REPORT=ON
+          cmake --build build/vec-report --target vdb_internals --parallel 2 2>&1 | tee build/vec-report.log"
+      - name: Check hot loops are vectorised
+        if: matrix.preset == 'release' || matrix.preset == 'linux-clang'
+        run: python python/check_vectorisation.py --compiler ${{ matrix.preset == 'release' && 'gcc' || 'clang' }} --log build/vec-report.log --source src/internals/distance.cpp
       - name: Run result-ordering benchmark
         if: matrix.preset == 'release'
         run: nix-shell --run './build/release/bench/vdb_result_order_benchmark --benchmark_min_time=0.1s --benchmark_repetitions=5 --benchmark_out=build/release/result-order.json --benchmark_out_format=json'
