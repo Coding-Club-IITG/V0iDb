@@ -543,10 +543,10 @@ TEST(DistanceManyToMany, BothInputTypesMatchDirectReference) {
     std::vector<CentroidDistance> float_out(kVectors * kCentroids, -1.0F);
     Counters byte_counters;
     Counters float_counters;
-    ASSERT_TRUE(distance::l2_many_to_many(bytes.view(), centroids.view(), byte_out, byte_counters)
-                    .ok());
-    ASSERT_TRUE(distance::l2_many_to_many(floats.view(), centroids.view(), float_out, float_counters)
-                    .ok());
+    ASSERT_TRUE(
+        distance::l2_many_to_many(bytes.view(), centroids.view(), byte_out, byte_counters).ok());
+    ASSERT_TRUE(
+        distance::l2_many_to_many(floats.view(), centroids.view(), float_out, float_counters).ok());
     for (std::size_t v = 0; v < kVectors; ++v) {
         for (std::size_t c = 0; c < kCentroids; ++c) {
             const std::size_t index = v * kCentroids + c;

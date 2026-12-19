@@ -8,8 +8,7 @@ ScanDistance l2_sq_u8(std::span<const std::uint8_t> a, std::span<const std::uint
                       std::uint32_t dimension) noexcept {
     ScanDistance sum = 0;
     for (std::uint32_t i = 0; i < dimension; ++i) {
-        const ScanDistance diff =
-            static_cast<ScanDistance>(a[i]) - static_cast<ScanDistance>(b[i]);
+        const ScanDistance diff = static_cast<ScanDistance>(a[i]) - static_cast<ScanDistance>(b[i]);
         sum += diff * diff;
     }
     return sum;
