@@ -16,3 +16,7 @@ endif()
 add_executable(vdb_result_order_benchmark result_order_benchmark.cpp)
 target_link_libraries(vdb_result_order_benchmark PRIVATE
     vdb_contracts vdb_build_options benchmark::benchmark_main)
+
+add_executable(vdb_distance_benchmark distance_benchmark.cpp)
+target_link_libraries(vdb_distance_benchmark PRIVATE
+    vdb::internals vdb_build_options benchmark::benchmark_main)

@@ -168,3 +168,13 @@ gtest_discover_tests(vdb_segment_layout_tests DISCOVERY_MODE PRE_TEST PROPERTIES
 add_executable(vdb_segment_store_tests unit/internals/segment_store_test.cpp)
 target_link_libraries(vdb_segment_store_tests PRIVATE vdb_formats vdb_build_options GTest::gtest_main)
 gtest_discover_tests(vdb_segment_store_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
+add_executable(vdb_kernels_tests unit/internals/kernels_test.cpp)
+target_link_libraries(vdb_kernels_tests
+    PRIVATE
+        vdb::internals
+        vdb_build_options
+        vdb_sanitizers
+        GTest::gtest_main
+)
+gtest_discover_tests(vdb_kernels_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
