@@ -43,7 +43,12 @@ constexpr std::uint32_t pad_dimension(std::uint32_t logical_dim) noexcept {
     return (logical_dim + (vdb::dimension_multiple - 1U)) & ~(vdb::dimension_multiple - 1U);
 }
 
-VecStoreHeader make_vec_store_header(std::uint32_t num_vectors, std::uint32_t logical_dim,
+struct VecStoreShape {
+    std::uint32_t num_vectors = 0;
+    std::uint32_t logical_dim = 0;
+};
+
+VecStoreHeader make_vec_store_header(VecStoreShape shape,
                                      VecDType dtype = VecDType::kUInt8) noexcept;
 
 class VectorStore final : public vdb::VectorStore {
@@ -60,8 +65,7 @@ class VectorStore final : public vdb::VectorStore {
     static StatusOr<VectorStore> open_file(const std::filesystem::path& path);
 
     static StatusOr<VectorStore> from_aligned_span(std::span<const std::uint8_t> aligned_payload,
-                                                   std::uint32_t num_vectors,
-                                                   std::uint32_t logical_dim,
+                                                   VecStoreShape shape,
                                                    std::size_t file_base_offset = 64U);
 
     std::uint64_t size() const noexcept override { return num_vectors_; }

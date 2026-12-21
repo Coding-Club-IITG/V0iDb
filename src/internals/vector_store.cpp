@@ -17,15 +17,14 @@ std::uint32_t compute_header_crc32c(const VecStoreHeader& header) noexcept {
 
 } // namespace
 
-VecStoreHeader make_vec_store_header(std::uint32_t num_vectors, std::uint32_t logical_dim,
-                                     VecDType dtype) noexcept {
+VecStoreHeader make_vec_store_header(VecStoreShape shape, VecDType dtype) noexcept {
     VecStoreHeader header{};
     std::memcpy(header.magic, kVecStoreMagic.data(), kVecStoreMagic.size());
     header.version = kVecStoreVersion;
     header.endian_tag = kVecStoreEndianTag;
-    header.num_vectors = num_vectors;
-    header.logical_dim = logical_dim;
-    header.padded_dim = pad_dimension(logical_dim);
+    header.num_vectors = shape.num_vectors;
+    header.logical_dim = shape.logical_dim;
+    header.padded_dim = pad_dimension(shape.logical_dim);
     header.dtype = static_cast<std::uint8_t>(dtype);
     header.header_crc32c = compute_header_crc32c(header);
     return header;
@@ -94,19 +93,18 @@ StatusOr<VectorStore> VectorStore::open_file(const std::filesystem::path& path) 
 }
 
 StatusOr<VectorStore> VectorStore::from_aligned_span(std::span<const std::uint8_t> aligned_payload,
-                                                     std::uint32_t num_vectors,
-                                                     std::uint32_t logical_dim,
+                                                     VecStoreShape shape,
                                                      std::size_t file_base_offset) {
-    if (logical_dim == 0U || logical_dim > vdb::max_dimension) {
+    if (shape.logical_dim == 0U || shape.logical_dim > vdb::max_dimension) {
         return Status(StatusCode::invalid_argument, "Invalid logical dimension");
     }
     if (reinterpret_cast<std::uintptr_t>(aligned_payload.data()) % vdb::dimension_multiple != 0U) {
         return Status(StatusCode::invalid_argument, "VectorStore span must be 32-byte aligned");
     }
 
-    const std::uint32_t padded = pad_dimension(logical_dim);
+    const std::uint32_t padded = pad_dimension(shape.logical_dim);
     const std::uint64_t expected_bytes =
-        static_cast<std::uint64_t>(num_vectors) * static_cast<std::uint64_t>(padded);
+        static_cast<std::uint64_t>(shape.num_vectors) * static_cast<std::uint64_t>(padded);
     if (static_cast<std::uint64_t>(aligned_payload.size()) != expected_bytes) {
         return Status(StatusCode::invalid_argument,
                       "VectorStore span size does not match N * D_pad");
@@ -115,8 +113,8 @@ StatusOr<VectorStore> VectorStore::from_aligned_span(std::span<const std::uint8_
     VectorStore store;
     store.payload_ptr_ = aligned_payload.data();
     store.file_base_offset_ = file_base_offset;
-    store.num_vectors_ = num_vectors;
-    store.logical_dim_ = logical_dim;
+    store.num_vectors_ = shape.num_vectors;
+    store.logical_dim_ = shape.logical_dim;
     store.padded_dim_ = padded;
     return store;
 }

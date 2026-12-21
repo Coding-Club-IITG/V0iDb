@@ -40,33 +40,33 @@ class InternalsStorageTest : public ::testing::Test {
 
     fs::path temp_dir_;
 };
-
-void write_bvecs(const fs::path& path, std::uint32_t num_vectors, std::uint32_t dim,
+void write_bvecs(const fs::path& path, vdb::internals::VecStoreShape shape,
                  std::uint8_t seed_offset = 0U) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     ASSERT_TRUE(out.is_open());
-    for (std::uint32_t i = 0; i < num_vectors; ++i) {
-        out.write(reinterpret_cast<const char*>(&dim), sizeof(dim));
-        std::vector<std::uint8_t> row(dim);
-        for (std::uint32_t d = 0; d < dim; ++d) {
+    for (std::uint32_t i = 0; i < shape.num_vectors; ++i) {
+        out.write(reinterpret_cast<const char*>(&shape.logical_dim), sizeof(shape.logical_dim));
+        std::vector<std::uint8_t> row(shape.logical_dim);
+        for (std::uint32_t d = 0; d < shape.logical_dim; ++d) {
             row[d] = static_cast<std::uint8_t>((i * 13U + d * 7U + seed_offset) & 0xFFU);
         }
-        out.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(dim));
+        out.write(reinterpret_cast<const char*>(row.data()),
+                  static_cast<std::streamsize>(shape.logical_dim));
     }
     ASSERT_TRUE(out.good());
 }
 
-void write_fvecs(const fs::path& path, std::uint32_t num_vectors, std::uint32_t dim) {
+void write_fvecs(const fs::path& path, vdb::internals::VecStoreShape shape) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     ASSERT_TRUE(out.is_open());
-    for (std::uint32_t i = 0; i < num_vectors; ++i) {
-        out.write(reinterpret_cast<const char*>(&dim), sizeof(dim));
-        std::vector<float> row(dim);
-        for (std::uint32_t d = 0; d < dim; ++d) {
+    for (std::uint32_t i = 0; i < shape.num_vectors; ++i) {
+        out.write(reinterpret_cast<const char*>(&shape.logical_dim), sizeof(shape.logical_dim));
+        std::vector<float> row(shape.logical_dim);
+        for (std::uint32_t d = 0; d < shape.logical_dim; ++d) {
             row[d] = static_cast<float>((i * 5U + d * 3U) % 256U);
         }
         out.write(reinterpret_cast<const char*>(row.data()),
-                  static_cast<std::streamsize>(dim * sizeof(float)));
+                  static_cast<std::streamsize>(shape.logical_dim * sizeof(float)));
     }
     ASSERT_TRUE(out.good());
 }
@@ -77,7 +77,7 @@ TEST_F(InternalsStorageTest, ConvertBvecsAndFvecsZeroCopyRoundTrip) {
 
     const fs::path bvecs_path = temp_dir_ / "sample.bvecs";
     const fs::path vdb_from_bvecs = temp_dir_ / "from_bvecs.vdbvec";
-    write_bvecs(bvecs_path, kNum, kDim);
+    write_bvecs(bvecs_path, {kNum, kDim});
 
     auto conv_or = convert_bvecs_to_vdbvec(bvecs_path, vdb_from_bvecs, kDim);
     ASSERT_TRUE(conv_or.ok()) << conv_or.status().message();
@@ -114,7 +114,7 @@ TEST_F(InternalsStorageTest, ConvertBvecsAndFvecsZeroCopyRoundTrip) {
 
     const fs::path fvecs_path = temp_dir_ / "sample.fvecs";
     const fs::path vdb_from_fvecs = temp_dir_ / "from_fvecs.vdbvec";
-    write_fvecs(fvecs_path, 32U, kDim);
+    write_fvecs(fvecs_path, {32U, kDim});
     auto fconv_or = convert_fvecs_to_vdbvec(fvecs_path, vdb_from_fvecs, kDim);
     ASSERT_TRUE(fconv_or.ok()) << fconv_or.status().message();
 
@@ -130,7 +130,7 @@ TEST_F(InternalsStorageTest, PaddingAlignmentAndBoundsSafety) {
     for (const std::uint32_t dim : dims) {
         const fs::path raw = temp_dir_ / ("d_" + std::to_string(dim) + ".bvecs");
         const fs::path out = temp_dir_ / ("d_" + std::to_string(dim) + ".vdbvec");
-        write_bvecs(raw, 17U, dim);
+        write_bvecs(raw, {17U, dim});
         ASSERT_TRUE(convert_bvecs_to_vdbvec(raw, out, dim).ok());
 
         auto store_or = VectorStore::open_file(out);
@@ -156,7 +156,7 @@ TEST_F(InternalsStorageTest, PaddingAlignmentAndBoundsSafety) {
 
     alignas(64) std::array<std::uint8_t, 128> buf{};
     auto unaligned_or = VectorStore::from_aligned_span(
-        std::span<const std::uint8_t>(buf.data() + 1U, 64U), 2U, 32U);
+        std::span<const std::uint8_t>(buf.data() + 1U, 64U), {2U, 32U});
     EXPECT_FALSE(unaligned_or.ok());
     EXPECT_EQ(unaligned_or.status().code(), StatusCode::invalid_argument);
 }
@@ -171,7 +171,7 @@ TEST_F(InternalsStorageTest, RejectsEmptyTruncatedAndCorruptedFiles) {
 
     const fs::path raw = temp_dir_ / "valid.bvecs";
     const fs::path valid = temp_dir_ / "valid.vdbvec";
-    write_bvecs(raw, 64U, 128U);
+    write_bvecs(raw, {64U, 128U});
     ASSERT_TRUE(convert_bvecs_to_vdbvec(raw, valid, 128U).ok());
 
     const fs::path trunc1 = temp_dir_ / "trunc1.vdbvec";
@@ -204,7 +204,7 @@ TEST_F(InternalsStorageTest, RejectsEmptyTruncatedAndCorruptedFiles) {
     const fs::path bad_dtype = temp_dir_ / "bad_dtype.vdbvec";
     fs::copy_file(valid, bad_dtype);
     {
-        const VecStoreHeader hdr = make_vec_store_header(64U, 128U, VecDType::kFloat32);
+        const VecStoreHeader hdr = make_vec_store_header({64U, 128U}, VecDType::kFloat32);
         std::fstream f(bad_dtype, std::ios::binary | std::ios::in | std::ios::out);
         f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
     }
@@ -261,7 +261,7 @@ TEST_F(InternalsStorageTest, PageCounterStraddleAndMultiThreadedDeterminism) {
     const fs::path raw = temp_dir_ / "pages.bvecs";
     const fs::path vdb = temp_dir_ / "pages.vdbvec";
     constexpr std::uint32_t kNum = 256U;
-    write_bvecs(raw, kNum, 128U);
+    write_bvecs(raw, {kNum, 128U});
     ASSERT_TRUE(convert_bvecs_to_vdbvec(raw, vdb, 128U).ok());
 
     auto store_or = VectorStore::open_file(vdb);

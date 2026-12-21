@@ -4,12 +4,17 @@
 #include "vdb/types.hpp"
 
 #include <cstddef>
+#include <filesystem>
+#include <memory>
 #include <span>
 
 namespace vdb {
 
 class MappedFile {
   public:
+    // Implemented by the platform-backed mapping layer.
+    static StatusOr<std::unique_ptr<MappedFile>> open_readonly(const std::filesystem::path& path);
+
     virtual ~MappedFile() = default;
     virtual Blob bytes() const noexcept = 0;
     virtual StatusOr<std::span<std::byte>> writable_bytes() = 0;
@@ -17,6 +22,16 @@ class MappedFile {
     virtual Status grow(std::size_t bytes) = 0;
     // Destruction releases resources without a durability guarantee.
     virtual Status flush() = 0;
+};
+
+// Sequential segment output; mapping is reserved for reads.
+class WritableFile {
+  public:
+    virtual ~WritableFile() = default;
+    static StatusOr<std::unique_ptr<WritableFile>> create_new(const std::filesystem::path& path);
+    virtual Status append(Blob bytes) = 0;
+    virtual Status sync() = 0;
+    virtual Status close() = 0;
 };
 
 class VectorStore {

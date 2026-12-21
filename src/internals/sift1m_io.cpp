@@ -16,7 +16,7 @@ namespace vdb::internals {
 
 namespace {
 
-constexpr std::size_t kChunkTargetBytes = 1024U * 1024U;
+constexpr std::size_t kChunkTargetBytes = std::size_t{1024} * std::size_t{1024};
 
 std::uint32_t read_u32_le(const std::uint8_t* ptr) noexcept {
     std::uint32_t val = 0;
@@ -30,10 +30,15 @@ float read_f32_le(const std::uint8_t* ptr) noexcept {
     return val;
 }
 
-StatusOr<ConvertResult> convert_vecs_impl(const std::filesystem::path& src_path,
-                                          const std::filesystem::path& dst_path,
-                                          std::uint32_t expected_dim, bool is_float_input) {
-    std::ifstream in(src_path, std::ios::binary | std::ios::ate);
+struct ConvertVecsArgs {
+    const std::filesystem::path& src_path;
+    const std::filesystem::path& dst_path;
+    std::uint32_t expected_dim;
+    bool is_float_input;
+};
+
+StatusOr<ConvertResult> convert_vecs_impl(const ConvertVecsArgs& args) {
+    std::ifstream in(args.src_path, std::ios::binary | std::ios::ate);
     if (!in.is_open()) {
         return Status(StatusCode::not_found, "Failed to open input vector file");
     }
@@ -58,12 +63,12 @@ StatusOr<ConvertResult> convert_vecs_impl(const std::filesystem::path& src_path,
     if (logical_dim == 0U || logical_dim > vdb::max_dimension) {
         return Status(StatusCode::corrupt_data, "Input vector dimension out of valid range");
     }
-    if (expected_dim != 0U && logical_dim != expected_dim) {
+    if (args.expected_dim != 0U && logical_dim != args.expected_dim) {
         return Status(StatusCode::invalid_argument,
                       "Input vector dimension does not match expected_dim");
     }
 
-    const std::uint64_t elem_size = is_float_input ? sizeof(float) : sizeof(std::uint8_t);
+    const std::uint64_t elem_size = args.is_float_input ? sizeof(float) : sizeof(std::uint8_t);
     const std::uint64_t src_row_bytes =
         sizeof(std::uint32_t) + static_cast<std::uint64_t>(logical_dim) * elem_size;
     if (raw_size % src_row_bytes != 0U) {
@@ -80,7 +85,7 @@ StatusOr<ConvertResult> convert_vecs_impl(const std::filesystem::path& src_path,
     const std::uint64_t dst_file_size =
         sizeof(VecStoreHeader) + total_vectors_u64 * static_cast<std::uint64_t>(padded_dim);
 
-    const std::filesystem::path staging_path = platform::staging_path_for(dst_path);
+    const std::filesystem::path staging_path = platform::staging_path_for(args.dst_path);
     auto out_or = platform::WritableFile::create_exclusive(staging_path);
     if (!out_or.ok()) {
         return out_or.status();
@@ -98,7 +103,8 @@ StatusOr<ConvertResult> convert_vecs_impl(const std::filesystem::path& src_path,
         return st;
     }
 
-    const VecStoreHeader header = make_vec_store_header(num_vectors, logical_dim, VecDType::kUInt8);
+    const VecStoreHeader header =
+        make_vec_store_header({num_vectors, logical_dim}, VecDType::kUInt8);
     std::array<std::uint8_t, sizeof(VecStoreHeader)> header_bytes{};
     std::memcpy(header_bytes.data(), &header, sizeof(VecStoreHeader));
 
@@ -128,7 +134,8 @@ StatusOr<ConvertResult> convert_vecs_impl(const std::filesystem::path& src_path,
         }
 
         // Zero-fill output chunk so tail padding [logical_dim, padded_dim) is strictly 0x00.
-        std::fill(out_buf.begin(), out_buf.begin() + static_cast<std::ptrdiff_t>(out_bytes), 0U);
+        std::fill(out_buf.begin(), out_buf.begin() + static_cast<std::ptrdiff_t>(out_bytes),
+                  std::uint8_t{0});
 
         for (std::size_t r = 0; r < batch; ++r) {
             const std::uint8_t* src_row =
@@ -142,7 +149,7 @@ StatusOr<ConvertResult> convert_vecs_impl(const std::filesystem::path& src_path,
             std::uint8_t* dst_row = out_buf.data() + r * static_cast<std::size_t>(padded_dim);
             const std::uint8_t* src_data = src_row + sizeof(std::uint32_t);
 
-            if (!is_float_input) {
+            if (!args.is_float_input) {
                 std::memcpy(dst_row, src_data, logical_dim);
             } else {
                 for (std::uint32_t d = 0; d < logical_dim; ++d) {
@@ -177,13 +184,13 @@ StatusOr<ConvertResult> convert_vecs_impl(const std::filesystem::path& src_path,
         cleanup_staging();
         return st;
     }
-    if (Status st = platform::atomic_replace(staging_path, dst_path); !st.ok()) {
+    if (Status st = platform::atomic_replace(staging_path, args.dst_path); !st.ok()) {
         cleanup_staging();
         return st;
     }
 
     const std::filesystem::path parent_dir =
-        dst_path.has_parent_path() ? dst_path.parent_path() : std::filesystem::path(".");
+        args.dst_path.has_parent_path() ? args.dst_path.parent_path() : std::filesystem::path(".");
     if (Status st = platform::sync_directory(parent_dir); !st.ok()) {
         return st;
     }
@@ -202,13 +209,19 @@ StatusOr<ConvertResult> convert_vecs_impl(const std::filesystem::path& src_path,
 StatusOr<ConvertResult> convert_bvecs_to_vdbvec(const std::filesystem::path& src_bvecs,
                                                 const std::filesystem::path& dst_vdbvec,
                                                 std::uint32_t expected_dim) {
-    return convert_vecs_impl(src_bvecs, dst_vdbvec, expected_dim, /*is_float_input=*/false);
+    return convert_vecs_impl({.src_path = src_bvecs,
+                              .dst_path = dst_vdbvec,
+                              .expected_dim = expected_dim,
+                              .is_float_input = false});
 }
 
 StatusOr<ConvertResult> convert_fvecs_to_vdbvec(const std::filesystem::path& src_fvecs,
                                                 const std::filesystem::path& dst_vdbvec,
                                                 std::uint32_t expected_dim) {
-    return convert_vecs_impl(src_fvecs, dst_vdbvec, expected_dim, /*is_float_input=*/true);
+    return convert_vecs_impl({.src_path = src_fvecs,
+                              .dst_path = dst_vdbvec,
+                              .expected_dim = expected_dim,
+                              .is_float_input = true});
 }
 
 } // namespace vdb::internals
