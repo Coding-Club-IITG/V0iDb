@@ -42,26 +42,31 @@ struct ProbeLayout {
     std::size_t gather_rows = 0;
 };
 
-[[nodiscard]] ProbeLayout compute_probe_layout(std::size_t parent_count, std::size_t leaf_count,
-                                               std::uint32_t stride) noexcept {
+struct ProbeDims {
+    std::size_t parent_count = 0;
+    std::size_t leaf_count = 0;
+    std::uint32_t stride = 0;
+};
+
+[[nodiscard]] ProbeLayout compute_probe_layout(const ProbeDims& dims) noexcept {
     ProbeLayout layout;
-    layout.gather_rows = std::min(leaf_count, kGatherTile);
+    layout.gather_rows = std::min(dims.leaf_count, kGatherTile);
 
     std::size_t offset = 0;
     layout.parent_distances_offset = offset;
-    offset = align_up(offset + parent_count * sizeof(CentroidDistance), block_alignment);
+    offset = align_up(offset + dims.parent_count * sizeof(CentroidDistance), block_alignment);
 
     layout.parent_candidates_offset = offset;
-    offset = align_up(offset + parent_count * sizeof(Candidate), block_alignment);
+    offset = align_up(offset + dims.parent_count * sizeof(Candidate), block_alignment);
 
     layout.child_distances_offset = offset;
-    offset = align_up(offset + leaf_count * sizeof(CentroidDistance), block_alignment);
+    offset = align_up(offset + dims.leaf_count * sizeof(CentroidDistance), block_alignment);
 
     layout.child_candidates_offset = offset;
-    offset = align_up(offset + leaf_count * sizeof(Candidate), block_alignment);
+    offset = align_up(offset + dims.leaf_count * sizeof(Candidate), block_alignment);
 
     layout.gather_offset = offset;
-    offset = align_up(offset + layout.gather_rows * stride * sizeof(float), block_alignment);
+    offset = align_up(offset + layout.gather_rows * dims.stride * sizeof(float), block_alignment);
 
     layout.total_bytes = offset;
     return layout;
@@ -200,7 +205,7 @@ std::size_t CentroidIndex::scratch_bytes(std::size_t /*probes*/) const noexcept 
     if (leaf_count_ == 0U || parent_count_ == 0U) {
         return 0U;
     }
-    return compute_probe_layout(parent_count_, leaf_count_, stride_).total_bytes;
+    return compute_probe_layout(ProbeDims{parent_count_, leaf_count_, stride_}).total_bytes;
 }
 
 std::size_t CentroidIndex::max_probe_candidates(std::size_t probes) const noexcept {
@@ -222,7 +227,7 @@ StatusOr<std::size_t> CentroidIndex::probe(VectorView query, std::size_t probes,
                       "query size does not match CentroidIndex stride"};
     }
 
-    const ProbeLayout layout = compute_probe_layout(parent_count_, leaf_count_, stride_);
+    const ProbeLayout layout = compute_probe_layout(ProbeDims{parent_count_, leaf_count_, stride_});
     if (scratch.size() < layout.total_bytes ||
         (reinterpret_cast<std::uintptr_t>(scratch.data()) % block_alignment) != 0U) {
         return Status{StatusCode::invalid_argument, "scratch buffer undersized or unaligned"};

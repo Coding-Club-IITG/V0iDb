@@ -18,26 +18,30 @@ constexpr std::size_t kGatherTile = 256;
     return (value + alignment - 1U) & ~(alignment - 1U);
 }
 
-[[nodiscard]] bool is_valid_csr(const CsrView<NodeId>& csr, std::size_t row_count,
-                                std::size_t child_limit) noexcept {
-    if (csr.offsets.size() != row_count + 1U || csr.offsets.front() != 0U ||
+struct CsrBounds {
+    std::size_t row_count = 0;
+    std::size_t child_limit = 0;
+};
+
+[[nodiscard]] bool is_valid_csr(const CsrView<NodeId>& csr, const CsrBounds& bounds) noexcept {
+    if (csr.offsets.size() != bounds.row_count + 1U || csr.offsets.front() != 0U ||
         csr.offsets.back() != csr.entries.size()) {
         return false;
     }
-    for (std::size_t i = 0; i < row_count; ++i) {
+    for (std::size_t i = 0; i < bounds.row_count; ++i) {
         if (csr.offsets[i] > csr.offsets[i + 1U]) {
             return false;
         }
     }
     for (const NodeId id : csr.entries) {
-        if (id >= child_limit) {
+        if (id >= bounds.child_limit) {
             return false;
         }
     }
     return true;
 }
 
-[[nodiscard]] Status validate_hierarchy(const HierarchyView& hierarchy) noexcept {
+[[nodiscard]] Status validate_hierarchy(const HierarchyView& hierarchy) {
     if (hierarchy.levels.empty()) {
         return Status{};
     }
@@ -59,9 +63,9 @@ constexpr std::size_t kGatherTile = 256;
             return Status{StatusCode::invalid_argument, "hierarchy centroid buffer too small"};
         }
         if (l > 0U) {
-            const std::size_t child_limit = hierarchy.levels[l - 1U].centroids.rows;
-            if (!is_valid_csr(level.owned_children, c.rows, child_limit) ||
-                !is_valid_csr(level.overlap_children, c.rows, child_limit)) {
+            const CsrBounds bounds{c.rows, hierarchy.levels[l - 1U].centroids.rows};
+            if (!is_valid_csr(level.owned_children, bounds) ||
+                !is_valid_csr(level.overlap_children, bounds)) {
                 return Status{StatusCode::invalid_argument, "invalid hierarchy child CSR"};
             }
         }
@@ -120,33 +124,38 @@ struct ScratchLayout {
     return a.distance < b.distance || (a.distance == b.distance && a.posting < b.posting);
 }
 
+struct GatherScratch {
+    std::span<CentroidDistance> distances;
+    std::span<float> gather_buf;
+    std::size_t gather_rows = 0;
+};
+
 void score_gathered(VectorView query, const CentroidBlock& level_centroids,
-                    std::span<Candidate> candidates, std::span<CentroidDistance> distances,
-                    std::span<float> gather_buf, std::size_t gather_rows, Counters& counters,
+                    std::span<Candidate> candidates, GatherScratch& gs, Counters& counters,
                     Status& status) noexcept {
     const std::uint32_t stride = level_centroids.stride;
     const std::uint32_t dim = level_centroids.dimension;
 
-    for (std::size_t base = 0; base < candidates.size(); base += gather_rows) {
-        const std::size_t count = std::min(gather_rows, candidates.size() - base);
+    for (std::size_t base = 0; base < candidates.size(); base += gs.gather_rows) {
+        const std::size_t count = std::min(gs.gather_rows, candidates.size() - base);
         for (std::size_t i = 0; i < count; ++i) {
             const float* src = level_centroids.data.data() +
                                static_cast<std::size_t>(candidates[base + i].posting) * stride;
-            std::memcpy(gather_buf.data() + i * stride, src, stride * sizeof(float));
+            std::memcpy(gs.gather_buf.data() + i * stride, src, stride * sizeof(float));
         }
 
         const CentroidBlock block{
-            .data = std::span<const float>(gather_buf.data(), count * stride),
+            .data = std::span<const float>(gs.gather_buf.data(), count * stride),
             .rows = count,
             .dimension = dim,
             .stride = stride,
         };
-        status = distance::l2_one_to_many(query, block, distances.subspan(0, count), counters);
+        status = distance::l2_one_to_many(query, block, gs.distances.subspan(0, count), counters);
         if (!status.ok()) {
             return;
         }
         for (std::size_t i = 0; i < count; ++i) {
-            candidates[base + i].distance = distances[i];
+            candidates[base + i].distance = gs.distances[i];
         }
     }
 }
@@ -258,8 +267,9 @@ StatusOr<std::size_t> descend(const HierarchyView& hierarchy, VectorView query, 
         }
 
         Status score_status{};
-        score_gathered(query, child_level.centroids, candidates.subspan(0, unique_count), distances,
-                       gather_buf, layout.gather_rows, counters, score_status);
+        GatherScratch gs{distances, gather_buf, layout.gather_rows};
+        score_gathered(query, child_level.centroids, candidates.subspan(0, unique_count), gs,
+                       counters, score_status);
         if (!score_status.ok()) {
             return score_status;
         }

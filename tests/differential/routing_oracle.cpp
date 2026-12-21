@@ -18,11 +18,11 @@ struct AlignedScratch {
     std::span<std::byte> view;
 
     explicit AlignedScratch(std::size_t bytes) {
-        const std::size_t padded = bytes + vdb::block_alignment;
-        raw = std::make_unique<std::byte[]>(padded);
-        auto addr = reinterpret_cast<std::uintptr_t>(raw.get());
-        auto aligned = (addr + vdb::block_alignment - 1U) & ~(vdb::block_alignment - 1U);
-        view = std::span<std::byte>(reinterpret_cast<std::byte*>(aligned), bytes);
+        std::size_t space = bytes + vdb::block_alignment;
+        raw = std::make_unique<std::byte[]>(space);
+        void* ptr = raw.get();
+        void* aligned = std::align(vdb::block_alignment, bytes, ptr, space);
+        view = std::span<std::byte>(static_cast<std::byte*>(aligned), bytes);
     }
 };
 
@@ -45,7 +45,8 @@ TEST(RoutingOracleTest, DescentMatchesSerialReferenceAcrossThreadCounts) {
     std::vector<float> c0(kLeaves * kStride, 0.0F);
     for (std::size_t i = 0; i < kLeaves; ++i) {
         for (std::uint32_t d = 0; d < kDim; ++d) {
-            c0[i * kStride + d] = static_cast<float>((i * 7U + d * 3U) % 50U);
+            c0[i * kStride + d] =
+                static_cast<float>((i * 7U + static_cast<std::size_t>(d) * 3U) % 50U);
         }
     }
     std::vector<float> c1(kParents * kStride, 0.0F);
@@ -81,6 +82,7 @@ TEST(RoutingOracleTest, DescentMatchesSerialReferenceAcrossThreadCounts) {
 
     // Serial scalar reference
     std::vector<vdb::routing::Candidate> p_cands;
+    p_cands.reserve(kParents);
     for (std::size_t p = 0; p < kParents; ++p) {
         p_cands.push_back(
             {static_cast<vdb::PostingId>(p), scalar_l2(query, &c1[p * kStride], kDim)});
@@ -104,8 +106,10 @@ TEST(RoutingOracleTest, DescentMatchesSerialReferenceAcrossThreadCounts) {
     expanded.erase(std::unique(expanded.begin(), expanded.end()), expanded.end());
 
     std::vector<vdb::routing::Candidate> ref_out;
+    ref_out.reserve(expanded.size());
     for (const auto leaf : expanded) {
-        ref_out.push_back({leaf, scalar_l2(query, &c0[leaf * kStride], kDim)});
+        ref_out.push_back(
+            {leaf, scalar_l2(query, &c0[static_cast<std::size_t>(leaf) * kStride], kDim)});
     }
     std::sort(ref_out.begin(), ref_out.end(), cmp);
     ref_out.resize(std::min(kBeam, ref_out.size()));
@@ -115,6 +119,7 @@ TEST(RoutingOracleTest, DescentMatchesSerialReferenceAcrossThreadCounts) {
         std::vector<std::vector<vdb::routing::Candidate>> results(
             static_cast<std::size_t>(threads), std::vector<vdb::routing::Candidate>(kBeam));
         std::vector<std::thread> workers;
+        workers.reserve(static_cast<std::size_t>(threads));
         for (int t = 0; t < threads; ++t) {
             workers.emplace_back([&, t] {
                 AlignedScratch scratch(scratch_sz);
@@ -151,7 +156,8 @@ TEST(RoutingOracleTest, CentroidIndexIsBitIdenticalAcrossThreadCounts) {
     std::vector<float> leaves_data(kLeaves * kStride, 0.0F);
     for (std::size_t i = 0; i < kLeaves; ++i) {
         for (std::uint32_t d = 0; d < kDim; ++d) {
-            leaves_data[i * kStride + d] = static_cast<float>((i * 5U + d * 13U) % 70U);
+            leaves_data[i * kStride + d] =
+                static_cast<float>((i * 5U + static_cast<std::size_t>(d) * 13U) % 70U);
         }
     }
     vdb::CentroidBlock leaves{leaves_data, kLeaves, kDim, kStride};
@@ -175,6 +181,7 @@ TEST(RoutingOracleTest, CentroidIndexIsBitIdenticalAcrossThreadCounts) {
             static_cast<std::size_t>(threads), std::vector<vdb::routing::Candidate>(max_out));
         std::vector<std::size_t> counts(static_cast<std::size_t>(threads), 0);
         std::vector<std::thread> workers;
+        workers.reserve(static_cast<std::size_t>(threads));
         for (int t = 0; t < threads; ++t) {
             workers.emplace_back([&, t] {
                 AlignedScratch scratch(scratch_sz);
