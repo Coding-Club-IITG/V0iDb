@@ -41,6 +41,10 @@ add_library(vdb::api ALIAS vdb_api)
 target_link_libraries(vdb_api PUBLIC vdb_contracts vdb_sanitizers PRIVATE vdb_build_options)
 
 add_library(vdb_internals STATIC
+    src/internals/binary_encoding.cpp
+    src/internals/mapped_file.cpp
+    src/internals/vector_store.cpp
+    src/internals/sift1m_io.cpp
     src/internals/platform/platform_posix.cpp
     src/internals/platform/platform_win32.cpp
     src/internals/distance.cpp
@@ -62,6 +66,11 @@ endif()
 add_library(vdb::internals ALIAS vdb_internals)
 target_include_directories(vdb_internals PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(vdb_internals PUBLIC vdb_contracts vdb_sanitizers PRIVATE vdb_build_options)
+
+option(VDB_PAGE_COUNTING "Enable deterministic 4KiB page-touch counting" ON)
+if(VDB_PAGE_COUNTING)
+    target_compile_definitions(vdb_internals PUBLIC VDB_PAGE_COUNTING)
+endif()
 # Report flags are compiler specific (GCC's are unknown to clang-tidy), so enable this only in a
 # dedicated build tree, never in the tree whose compile_commands.json feeds the tidy target.
 option(VDB_VECTORISATION_REPORT "Emit per-loop vectorisation reports for the kernels" OFF)

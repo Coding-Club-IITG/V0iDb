@@ -126,3 +126,12 @@ FileAccess is the narrow test seam for these factories. In-memory tests exercise
 the complete format path but do not establish actual OS durability or Windows
 compatibility. Cross-platform golden samples and filesystem integration remain
 required before acceptance.
+
+## Ingest-only intermediate format (`.vdbvec`)
+
+The `.vdbvec` (`VDBVEC01`) format implemented by `sift1m_io` and
+`vdb::internals::VectorStore` is an ingest-only intermediate for offline
+conversion of raw SIFT `.bvecs`/`.fvecs` datasets (stripping the 4-byte
+per-record dimension prefix into 32-byte padded, 64-byte aligned rows). Sealed
+segments on disk always use the `V0IDBSEG` files (`base.vecs`, `base.ids`,
+etc.) defined above.
