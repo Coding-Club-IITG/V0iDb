@@ -95,6 +95,12 @@ WritableFile::~WritableFile() noexcept {
     }
 }
 
+WritableFile::WritableFile(WritableFile&& other) noexcept
+    : handle_(other.handle_), write_offset_(other.write_offset_) {
+    other.handle_ = -1;
+    other.write_offset_ = 0;
+}
+
 WritableFile& WritableFile::operator=(WritableFile&& other) noexcept {
     if (this != &other) {
         if (is_open()) {
@@ -193,7 +199,7 @@ bool WritableFile::is_open() const noexcept {
 }
 
 Status sync_directory(const std::filesystem::path& dir_path) {
-    HANDLE hDir = ::CreateFileW(dir_path.c_str(), GENERIC_READ,
+    HANDLE hDir = ::CreateFileW(dir_path.c_str(), GENERIC_READ | GENERIC_WRITE,
                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                 OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
 
