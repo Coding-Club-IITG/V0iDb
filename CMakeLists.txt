@@ -93,6 +93,7 @@ if(VDB_VECTORISATION_REPORT)
 endif()
 
 add_subdirectory(src/internals)
+add_subdirectory(src/routing)
 add_subdirectory(src/clustering/static)
 
 include(CTest)

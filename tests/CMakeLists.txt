@@ -225,3 +225,15 @@ target_link_libraries(vdb_static_clustering_oracle PRIVATE
     vdb_static_clustering vdb_clustering_test_support vdb_build_options GTest::gtest_main)
 gtest_discover_tests(vdb_static_clustering_oracle
     DISCOVERY_MODE PRE_TEST PROPERTIES LABELS "differential;static_clustering")
+
+add_executable(vdb_routing_tests unit/routing/routing_test.cpp)
+target_link_libraries(vdb_routing_tests PRIVATE
+    vdb::routing vdb_build_options GTest::gtest_main)
+gtest_discover_tests(vdb_routing_tests
+    DISCOVERY_MODE PRE_TEST PROPERTIES LABELS "unit;routing")
+
+add_executable(vdb_routing_oracle differential/routing_oracle.cpp)
+target_link_libraries(vdb_routing_oracle PRIVATE
+    vdb::routing vdb_build_options Threads::Threads GTest::gtest_main)
+gtest_discover_tests(vdb_routing_oracle
+    DISCOVERY_MODE PRE_TEST PROPERTIES LABELS "differential;routing")
