@@ -147,7 +147,7 @@ TEST_F(InternalsStorageTest, PaddingAlignmentAndBoundsSafety) {
         EXPECT_EQ(reinterpret_cast<std::uintptr_t>(blk_or.value().data.data()) % 64U, 0U);
 
         for (std::uint64_t i = 0; i < store.size(); ++i) {
-            auto row_or = store.at(i);
+            auto row_or = store.at(static_cast<RowId>(i));
             ASSERT_TRUE(row_or.ok());
             EXPECT_EQ(reinterpret_cast<std::uintptr_t>(row_or.value().data()) % 32U, 0U);
             for (std::uint32_t p = dim; p < store.stride(); ++p) {
@@ -284,6 +284,7 @@ TEST_F(InternalsStorageTest, PageCounterStraddleAndMultiThreadedDeterminism) {
          {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{16}}) {
         std::atomic<std::uint64_t> total{0U};
         std::vector<std::thread> workers;
+        workers.reserve(num_threads);
         const std::size_t chunk = kNum / num_threads;
 
         for (std::size_t t = 0; t < num_threads; ++t) {
@@ -292,7 +293,7 @@ TEST_F(InternalsStorageTest, PageCounterStraddleAndMultiThreadedDeterminism) {
                 const std::size_t begin = t * chunk;
                 const std::size_t end = (t + 1U == num_threads) ? kNum : begin + chunk;
                 for (std::size_t i = begin; i < end; ++i) {
-                    (void)store.at(i);
+                    (void)store.at(static_cast<RowId>(i));
                 }
                 total.fetch_add(exchange_tls_pages_touched(), std::memory_order_relaxed);
             });
