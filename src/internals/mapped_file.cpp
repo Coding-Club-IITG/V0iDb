@@ -1,5 +1,6 @@
 #include "internals/mapped_file.h"
 
+#include <memory>
 #include <utility>
 
 namespace vdb::internals {
@@ -76,3 +77,15 @@ Status MappedFile::advise(std::size_t offset, std::size_t length,
 }
 
 } // namespace vdb::internals
+
+namespace vdb {
+
+StatusOr<std::unique_ptr<MappedFile>> MappedFile::open_readonly(const std::filesystem::path& path) {
+    auto mapped_or = internals::MappedFile::open(path);
+    if (!mapped_or.ok()) {
+        return mapped_or.status();
+    }
+    return std::unique_ptr<MappedFile>(new internals::MappedFile(std::move(mapped_or.value())));
+}
+
+} // namespace vdb

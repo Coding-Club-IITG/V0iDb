@@ -41,6 +41,7 @@ add_library(vdb::api ALIAS vdb_api)
 target_link_libraries(vdb_api PUBLIC vdb_contracts vdb_sanitizers PRIVATE vdb_build_options)
 
 add_library(vdb_internals STATIC
+    src/internals/binary_encoding.cpp
     src/internals/mapped_file.cpp
     src/internals/vector_store.cpp
     src/internals/sift1m_io.cpp

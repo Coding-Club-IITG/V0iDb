@@ -1,5 +1,6 @@
 #include "internals/scan.h"
 
+#include "internals/page_counter.h"
 #include "vdb/distance.hpp"
 
 #include <cmath>
@@ -32,7 +33,9 @@ constexpr std::uint32_t kNoStamp = 0U;
         if (seen.test_and_set(row)) {
             continue;
         }
+        (void)internals::exchange_tls_pages_touched();
         auto vector_or = store.at(row);
+        internals::flush_tls_pages_touched(counters);
         if (!vector_or.ok()) {
             return vector_or.status();
         }

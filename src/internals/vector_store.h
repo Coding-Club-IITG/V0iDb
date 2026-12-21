@@ -1,6 +1,6 @@
 #pragma once
 
-#include "internals/crc32c.h"
+#include "internals/binary_encoding.hpp"
 #include "internals/mapped_file.h"
 #include "internals/page_counter.h"
 #include "vdb/status.hpp"
@@ -15,6 +15,11 @@
 
 namespace vdb::internals {
 
+// `.vdbvec` (magic "VDBVEC01") is an ingest-only intermediate format produced by
+// `sift1m_io` so raw SIFT `.bvecs`/`.fvecs` datasets can be memory-mapped with
+// 32-byte row stride and 64-byte payload alignment without copying. Sealed
+// database segments use the canonical `segment_format.md` layout (`base.vecs`
+// plus `base.ids`) opened through `vdb::segment_io::open_segment`.
 inline constexpr std::array<char, 8> kVecStoreMagic = {'V', 'D', 'B', 'V', 'E', 'C', '0', '1'};
 inline constexpr std::uint32_t kVecStoreVersion = 1U;
 inline constexpr std::uint32_t kVecStoreEndianTag = 0x01020304U;
@@ -48,6 +53,11 @@ struct VecStoreShape {
     std::uint32_t logical_dim = 0;
 };
 
+struct VecStorePaths {
+    std::filesystem::path vectors_path;
+    std::filesystem::path ids_path;
+};
+
 VecStoreHeader make_vec_store_header(VecStoreShape shape,
                                      VecDType dtype = VecDType::kUInt8) noexcept;
 
@@ -62,11 +72,17 @@ class VectorStore final : public vdb::VectorStore {
     VectorStore(const VectorStore&) = delete;
     VectorStore& operator=(const VectorStore&) = delete;
 
+    // Opens a standalone `.vdbvec` ingest file (row ordinal used as VecId).
     static StatusOr<VectorStore> open_file(const std::filesystem::path& path);
+
+    // Opens a `.vdbvec` file alongside a segment-format `base.ids` file so
+    // `id(row)` resolves external 64-bit IDs from `base.ids`.
+    static StatusOr<VectorStore> open_file(const VecStorePaths& paths);
 
     static StatusOr<VectorStore> from_aligned_span(std::span<const std::uint8_t> aligned_payload,
                                                    VecStoreShape shape,
-                                                   std::size_t file_base_offset = 64U);
+                                                   std::size_t file_base_offset = 64U,
+                                                   std::span<const VecId> external_ids = {});
 
     std::uint64_t size() const noexcept override { return num_vectors_; }
     std::uint32_t dimension() const noexcept override { return logical_dim_; }
@@ -78,7 +94,9 @@ class VectorStore final : public vdb::VectorStore {
 
   private:
     MappedFile mapped_file_;
+    MappedFile ids_mapped_file_;
     const std::uint8_t* payload_ptr_ = nullptr;
+    std::span<const VecId> ids_;
     std::size_t file_base_offset_ = sizeof(VecStoreHeader);
     std::uint32_t num_vectors_ = 0;
     std::uint32_t logical_dim_ = 0;

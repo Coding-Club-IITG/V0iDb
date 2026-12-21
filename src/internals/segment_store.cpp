@@ -1,5 +1,6 @@
 #include "segment_store.hpp"
 #include "binary_encoding.hpp"
+#include "page_counter.h"
 
 #include <algorithm>
 #include <array>
@@ -44,15 +45,19 @@ class Vectors final : public VectorStore {
         if (row >= data.rows) {
             return Status{StatusCode::not_found, "vector row out of range"};
         }
-        return data.data.subspan(static_cast<std::size_t>(row) * data.stride, data.stride);
+        const auto rel_offset = static_cast<std::size_t>(row) * data.stride;
+        internals::record_byte_touch(std::size_t{64} + rel_offset, data.stride);
+        return data.data.subspan(rel_offset, data.stride);
     }
     StatusOr<VectorBlock> block(RowId first, std::size_t count) const override {
         if (first > data.rows || count > data.rows - first) {
             return Status{StatusCode::not_found, "vector block out of range"};
         }
-        return VectorBlock{
-            data.data.subspan(static_cast<std::size_t>(first) * data.stride, count * data.stride),
-            count, data.dimension, data.stride};
+        const auto rel_offset = static_cast<std::size_t>(first) * data.stride;
+        const auto byte_len = count * data.stride;
+        internals::record_byte_touch(std::size_t{64} + rel_offset, byte_len);
+        return VectorBlock{data.data.subspan(rel_offset, byte_len), count, data.dimension,
+                           data.stride};
     }
     StatusOr<VecId> id(RowId row) const override {
         if (row >= ids.size()) {

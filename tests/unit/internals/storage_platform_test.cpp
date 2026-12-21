@@ -1,12 +1,18 @@
-#include "internals/crc32c.h"
+#include "internals/binary_encoding.hpp"
 #include "internals/mapped_file.h"
 #include "internals/page_counter.h"
 #include "internals/platform/platform.h"
+#include "internals/scan.h"
+#include "internals/segment_file.hpp"
+#include "internals/segment_store.hpp"
 #include "internals/sift1m_io.h"
 #include "internals/vector_store.h"
+#include "vdb/counters.hpp"
+#include "vdb/topk.hpp"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -89,9 +95,7 @@ TEST_F(InternalsStorageTest, ConvertBvecsAndFvecsZeroCopyRoundTrip) {
 
     auto mapped_or = MappedFile::open(vdb_from_bvecs);
     ASSERT_TRUE(mapped_or.ok());
-    EXPECT_EQ(
-        crc32c(std::span<const std::uint8_t>(mapped_or.value().data(), mapped_or.value().size())),
-        conv.whole_file_crc32c);
+    EXPECT_EQ(vdb::binary::crc32c(mapped_or.value().bytes()), conv.whole_file_crc32c);
 
     auto store_or = VectorStore::open_file(vdb_from_bvecs);
     ASSERT_TRUE(store_or.ok()) << store_or.status().message();
@@ -304,6 +308,107 @@ TEST_F(InternalsStorageTest, PageCounterStraddleAndMultiThreadedDeterminism) {
             EXPECT_EQ(total.load(), baseline) << "Mismatch at thread count " << num_threads;
         }
     }
+#endif
+}
+
+TEST_F(InternalsStorageTest, OpenReadonlyAndExternalIdsAndScanPageCounter) {
+    constexpr std::uint32_t kNum = 4U;
+    constexpr std::uint32_t kDim = 37U;
+    constexpr std::uint32_t kStride = 64U;
+
+    const fs::path bvecs_path = temp_dir_ / "ids_test.bvecs";
+    const fs::path vdbvec_path = temp_dir_ / "ids_test.vdbvec";
+    write_bvecs(bvecs_path, {kNum, kDim});
+    ASSERT_TRUE(convert_bvecs_to_vdbvec(bvecs_path, vdbvec_path, kDim).ok());
+
+    // Verify vdb::MappedFile::open_readonly links and maps real files.
+    auto ro_or = vdb::MappedFile::open_readonly(vdbvec_path);
+    ASSERT_TRUE(ro_or.ok()) << ro_or.status().message();
+    ASSERT_NE(ro_or.value(), nullptr);
+    EXPECT_EQ(ro_or.value()->bytes().size(), 64ULL + static_cast<std::uint64_t>(kNum) * kStride);
+
+    // Write a segment-format base.ids file with non-ordinal 64-bit external IDs.
+    const std::array<VecId, kNum> ext_ids{0xFFFFFFFFFFFFFFFFULL, 0x20000000000001ULL, 9001ULL,
+                                          42ULL};
+    std::array<std::byte, kNum * sizeof(VecId)> id_payload{};
+    for (std::size_t i = 0; i < ext_ids.size(); ++i) {
+        ASSERT_TRUE(vdb::binary::write_u64(
+                        std::span(id_payload).subspan(i * sizeof(VecId), sizeof(VecId)), ext_ids[i])
+                        .ok());
+    }
+    const fs::path ids_path = temp_dir_ / "base.ids";
+    {
+        auto wf_or = vdb::WritableFile::create_new(ids_path);
+        ASSERT_TRUE(wf_or.ok()) << wf_or.status().message();
+        const Blob payload_blob(id_payload);
+        auto written = vdb::segment_io::write_binary_file(
+            *wf_or.value(), {vdb::segment_io::FileKind::ids, kNum, 0U},
+            std::span<const Blob>(&payload_blob, 1U));
+        ASSERT_TRUE(written.ok()) << written.status().message();
+    }
+
+    // Open VectorStore with base.ids and verify external IDs are returned.
+    auto store_or = VectorStore::open_file(VecStorePaths{vdbvec_path, ids_path});
+    ASSERT_TRUE(store_or.ok()) << store_or.status().message();
+    const VectorStore& store = store_or.value();
+    for (std::uint32_t i = 0; i < kNum; ++i) {
+        auto id_or = store.id(i);
+        ASSERT_TRUE(id_or.ok()) << id_or.status().message();
+        EXPECT_EQ(id_or.value(), ext_ids[i]);
+    }
+    auto oob_id = store.id(kNum);
+    EXPECT_FALSE(oob_id.ok());
+    EXPECT_EQ(oob_id.status().code(), StatusCode::not_found);
+
+    // Verify from_aligned_span also resolves external IDs when provided.
+    alignas(64)
+        std::array<std::uint8_t, static_cast<std::size_t>(kNum) * static_cast<std::size_t>(kStride)>
+            aligned_buf{};
+    auto span_store_or = VectorStore::from_aligned_span(aligned_buf, {kNum, kDim}, 64U, ext_ids);
+    ASSERT_TRUE(span_store_or.ok()) << span_store_or.status().message();
+    EXPECT_EQ(span_store_or.value().id(0U).value(), ext_ids[0]);
+    EXPECT_EQ(span_store_or.value().id(1U).value(), ext_ids[1]);
+
+    // Verify scan::posting feeds logical page touches into Counters::pages_touched.
+    class SimpleTopK final : public vdb::TopK {
+      public:
+        // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+        Status reset(std::size_t k, std::size_t) override {
+            k_ = k;
+            items_.clear();
+            return {};
+        }
+        Status push(Result r) override {
+            items_.push_back(r);
+            return {};
+        }
+        Status merge(std::span<const Result> rs) override {
+            items_.insert(items_.end(), rs.begin(), rs.end());
+            return {};
+        }
+        StatusOr<std::size_t> sorted(std::span<Result> out) const override {
+            const std::size_t n = std::min(k_, std::min(items_.size(), out.size()));
+            std::copy_n(items_.begin(), n, out.begin());
+            return n;
+        }
+        std::vector<Result> items_;
+        std::size_t k_ = 0;
+    };
+
+    const std::array<std::uint8_t, kStride> query{};
+    const std::array<RowId, kNum> owned{0U, 1U, 2U, 3U};
+    const PostingView posting{0U, {}, owned, {}, {}, 0.0F};
+    vdb::scan::SeenSet seen;
+    seen.reset(kNum);
+    vdb::Counters counters;
+    SimpleTopK topk;
+    ASSERT_TRUE(topk.reset(kNum, kNum).ok());
+    ASSERT_TRUE(vdb::scan::posting(query, store, posting, seen, counters, topk).ok());
+    EXPECT_EQ(topk.items_.size(), kNum);
+    EXPECT_EQ(topk.items_[0].id, ext_ids[0]);
+    EXPECT_EQ(topk.items_[1].id, ext_ids[1]);
+#ifdef VDB_PAGE_COUNTING
+    EXPECT_EQ(counters.pages_touched, kNum);
 #endif
 }
 

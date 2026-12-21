@@ -1,6 +1,6 @@
 #include "internals/sift1m_io.h"
 
-#include "internals/crc32c.h"
+#include "internals/binary_encoding.hpp"
 #include "internals/platform/platform.h"
 #include "internals/vector_store.h"
 #include "vdb/types.hpp"
@@ -108,8 +108,8 @@ StatusOr<ConvertResult> convert_vecs_impl(const ConvertVecsArgs& args) {
     std::array<std::uint8_t, sizeof(VecStoreHeader)> header_bytes{};
     std::memcpy(header_bytes.data(), &header, sizeof(VecStoreHeader));
 
-    std::uint32_t running_crc = 0xFFFFFFFFU;
-    running_crc = crc32c_update(running_crc, header_bytes);
+    std::uint32_t running_crc = 0U;
+    running_crc = vdb::binary::crc32c(std::as_bytes(std::span(header_bytes)), running_crc);
     if (Status st = out.append(header_bytes); !st.ok()) {
         cleanup_staging();
         return st;
@@ -167,7 +167,7 @@ StatusOr<ConvertResult> convert_vecs_impl(const ConvertVecsArgs& args) {
         }
 
         const std::span<const std::uint8_t> out_span(out_buf.data(), out_bytes);
-        running_crc = crc32c_update(running_crc, out_span);
+        running_crc = vdb::binary::crc32c(std::as_bytes(out_span), running_crc);
         if (Status st = out.append(out_span); !st.ok()) {
             cleanup_staging();
             return st;
@@ -200,7 +200,7 @@ StatusOr<ConvertResult> convert_vecs_impl(const ConvertVecsArgs& args) {
         .logical_dim = logical_dim,
         .padded_dim = padded_dim,
         .file_size = dst_file_size,
-        .whole_file_crc32c = ~running_crc,
+        .whole_file_crc32c = running_crc,
     };
 }
 

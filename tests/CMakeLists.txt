@@ -44,16 +44,32 @@ add_executable(vdb_internals_tests
 target_link_libraries(vdb_internals_tests
     PRIVATE
         vdb::internals
+        vdb::formats
         vdb_build_options
         vdb_sanitizers
         GTest::gtest_main
 )
-gtest_discover_tests(vdb_internals_tests)
+gtest_discover_tests(vdb_internals_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
+add_executable(vdb_vector_store_oracle differential/vector_store_oracle.cpp)
+target_link_libraries(vdb_vector_store_oracle
+    PRIVATE
+        vdb::internals
+        vdb::formats
+        vdb_build_options
+        vdb_sanitizers
+        GTest::gtest_main
+)
+target_compile_definitions(vdb_vector_store_oracle PRIVATE
+    VDB_VECTOR_STORE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/vector_store")
+gtest_discover_tests(vdb_vector_store_oracle DISCOVERY_MODE PRE_TEST PROPERTIES LABELS differential)
 
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     add_test(NAME fixture_reproducibility
         COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/python/gen_fixtures.py" --check)
+    add_test(NAME vector_store_fixture_reproducibility
+        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/python/gen_vector_store_fixture.py" --check)
 endif()
 
 # Unit tests for the FixedArena allocator
