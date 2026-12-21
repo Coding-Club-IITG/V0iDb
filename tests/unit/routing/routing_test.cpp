@@ -30,7 +30,8 @@ std::vector<float> make_centroids(std::size_t rows, std::uint32_t dim, std::uint
     std::vector<float> data(rows * stride, 0.0F);
     for (std::size_t r = 0; r < rows; ++r) {
         for (std::uint32_t d = 0; d < dim; ++d) {
-            data[r * stride + d] = base_val + static_cast<float>(r) * step + 0.01F * static_cast<float>(d);
+            data[r * stride + d] =
+                base_val + static_cast<float>(r) * step + 0.01F * static_cast<float>(d);
         }
     }
     return data;
@@ -70,10 +71,12 @@ TEST(RoutingDescentTest, RejectsInvalidArguments) {
     vdb::Counters counters{};
 
     // Out smaller than beam
-    EXPECT_FALSE(vdb::routing::descend(h, query, 2, std::span(out).first(1), scratch.view, counters).ok());
+    EXPECT_FALSE(
+        vdb::routing::descend(h, query, 2, std::span(out).first(1), scratch.view, counters).ok());
     // Unaligned scratch
     if (scratch.view.size() > 1) {
-        EXPECT_FALSE(vdb::routing::descend(h, query, 2, out, scratch.view.subspan(1), counters).ok());
+        EXPECT_FALSE(
+            vdb::routing::descend(h, query, 2, out, scratch.view.subspan(1), counters).ok());
     }
     // Wrong query size
     std::vector<std::uint8_t> bad_query(16, 0);

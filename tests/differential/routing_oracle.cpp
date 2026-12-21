@@ -82,7 +82,8 @@ TEST(RoutingOracleTest, DescentMatchesSerialReferenceAcrossThreadCounts) {
     // Serial scalar reference
     std::vector<vdb::routing::Candidate> p_cands;
     for (std::size_t p = 0; p < kParents; ++p) {
-        p_cands.push_back({static_cast<vdb::PostingId>(p), scalar_l2(query, &c1[p * kStride], kDim)});
+        p_cands.push_back(
+            {static_cast<vdb::PostingId>(p), scalar_l2(query, &c1[p * kStride], kDim)});
     }
     auto cmp = [](const auto& a, const auto& b) {
         return a.distance < b.distance || (a.distance == b.distance && a.posting < b.posting);
@@ -118,8 +119,8 @@ TEST(RoutingOracleTest, DescentMatchesSerialReferenceAcrossThreadCounts) {
             workers.emplace_back([&, t] {
                 AlignedScratch scratch(scratch_sz);
                 vdb::Counters counters{};
-                auto n = vdb::routing::descend(h, query, kBeam, results[static_cast<std::size_t>(t)],
-                                                scratch.view, counters);
+                auto n = vdb::routing::descend(
+                    h, query, kBeam, results[static_cast<std::size_t>(t)], scratch.view, counters);
                 ASSERT_TRUE(n.ok());
                 ASSERT_EQ(n.value(), ref_out.size());
             });
@@ -130,11 +131,13 @@ TEST(RoutingOracleTest, DescentMatchesSerialReferenceAcrossThreadCounts) {
         for (int t = 0; t < threads; ++t) {
             for (std::size_t i = 0; i < ref_out.size(); ++i) {
                 EXPECT_EQ(results[static_cast<std::size_t>(t)][i].posting, ref_out[i].posting);
-                EXPECT_NEAR(results[static_cast<std::size_t>(t)][i].distance, ref_out[i].distance, 1e-4F);
+                EXPECT_NEAR(results[static_cast<std::size_t>(t)][i].distance, ref_out[i].distance,
+                            1e-4F);
             }
             if (t > 0) {
                 for (std::size_t i = 0; i < ref_out.size(); ++i) {
-                    EXPECT_EQ(results[static_cast<std::size_t>(t)][i].distance, results[0][i].distance);
+                    EXPECT_EQ(results[static_cast<std::size_t>(t)][i].distance,
+                              results[0][i].distance);
                 }
             }
         }
@@ -193,7 +196,8 @@ TEST(RoutingOracleTest, CentroidIndexIsBitIdenticalAcrossThreadCounts) {
                 ASSERT_EQ(counts[static_cast<std::size_t>(t)], baseline.size());
                 for (std::size_t i = 0; i < baseline.size(); ++i) {
                     EXPECT_EQ(results[static_cast<std::size_t>(t)][i].posting, baseline[i].posting);
-                    EXPECT_EQ(results[static_cast<std::size_t>(t)][i].distance, baseline[i].distance);
+                    EXPECT_EQ(results[static_cast<std::size_t>(t)][i].distance,
+                              baseline[i].distance);
                 }
             }
         }

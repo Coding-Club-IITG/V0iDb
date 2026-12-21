@@ -81,7 +81,8 @@ struct ScratchLayout {
     std::uint32_t stride = 0;
 };
 
-[[nodiscard]] ScratchLayout compute_layout(const HierarchyView& hierarchy, std::size_t beam) noexcept {
+[[nodiscard]] ScratchLayout compute_layout(const HierarchyView& hierarchy,
+                                           std::size_t beam) noexcept {
     ScratchLayout layout;
     if (hierarchy.levels.empty()) {
         return layout;
@@ -129,8 +130,8 @@ void score_gathered(VectorView query, const CentroidBlock& level_centroids,
     for (std::size_t base = 0; base < candidates.size(); base += gather_rows) {
         const std::size_t count = std::min(gather_rows, candidates.size() - base);
         for (std::size_t i = 0; i < count; ++i) {
-            const float* src =
-                level_centroids.data.data() + static_cast<std::size_t>(candidates[base + i].posting) * stride;
+            const float* src = level_centroids.data.data() +
+                               static_cast<std::size_t>(candidates[base + i].posting) * stride;
             std::memcpy(gather_buf.data() + i * stride, src, stride * sizeof(float));
         }
 

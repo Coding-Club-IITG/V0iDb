@@ -23,8 +23,7 @@ struct CentroidIndexOptions {
 // then scores the leaf children of the top `probes` parents.
 class CentroidIndex {
   public:
-    static StatusOr<CentroidIndex> build(CentroidBlock leaves,
-                                         const CentroidIndexOptions& options,
+    static StatusOr<CentroidIndex> build(CentroidBlock leaves, const CentroidIndexOptions& options,
                                          Counters& counters);
 
     [[nodiscard]] std::size_t leaf_count() const noexcept { return leaf_count_; }

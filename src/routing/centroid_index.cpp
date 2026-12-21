@@ -124,7 +124,8 @@ StatusOr<CentroidIndex> CentroidIndex::build(CentroidBlock leaves,
             .dimension = dim,
             .stride = stride,
         };
-        if (const Status s = distance::l2_many_to_many(leaves, parents_block, dist_matrix, counters);
+        if (const Status s =
+                distance::l2_many_to_many(leaves, parents_block, dist_matrix, counters);
             !s.ok()) {
             return s;
         }
@@ -217,7 +218,8 @@ StatusOr<std::size_t> CentroidIndex::probe(VectorView query, std::size_t probes,
         return Status{StatusCode::failed_precondition, "CentroidIndex is not built"};
     }
     if (query.size() != stride_) {
-        return Status{StatusCode::invalid_argument, "query size does not match CentroidIndex stride"};
+        return Status{StatusCode::invalid_argument,
+                      "query size does not match CentroidIndex stride"};
     }
 
     const ProbeLayout layout = compute_probe_layout(parent_count_, leaf_count_, stride_);
@@ -269,7 +271,8 @@ StatusOr<std::size_t> CentroidIndex::probe(VectorView query, std::size_t probes,
         const std::size_t batch = std::min(layout.gather_rows, child_count - base);
         for (std::size_t i = 0; i < batch; ++i) {
             const float* src =
-                leaves_.data.data() + static_cast<std::size_t>(child_cands_ptr[base + i].posting) * stride_;
+                leaves_.data.data() +
+                static_cast<std::size_t>(child_cands_ptr[base + i].posting) * stride_;
             std::memcpy(gather_ptr + i * stride_, src, stride_ * sizeof(float));
         }
 
