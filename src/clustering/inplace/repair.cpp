@@ -105,8 +105,7 @@ class Repairer {
         const Posting& a = st_.postings[ev_.child_a];
         const Posting& b = st_.postings[ev_.child_b];
         if (!a.overlap_rows.empty() || !b.overlap_rows.empty() || !a.overlap_distances.empty() ||
-            !b.overlap_distances.empty() || !a.nearest_of.empty() ||
-            !b.nearest_of.empty()) {
+            !b.overlap_distances.empty() || !a.nearest_of.empty() || !b.nearest_of.empty()) {
             return {StatusCode::failed_precondition,
                     "repair: children must start with empty lists"};
         }
