@@ -38,6 +38,7 @@ void beam_descend(const routing::HierarchyView& h, const std::uint8_t* x, std::s
         return;
     }
     std::vector<NodeId> ids;
+    ids.reserve(h.levels.back().centroids.rows);
     for (NodeId i = 0; i < h.levels.back().centroids.rows; ++i) {
         ids.push_back(i);
     }

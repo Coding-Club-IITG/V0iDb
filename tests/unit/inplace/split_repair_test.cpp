@@ -441,6 +441,7 @@ TEST(Split, TwoMeansExactMeansAndRadii) {
     ActiveState st(make_params(5));
     const auto data = make_data(DataKind::blobs, {400, 5}, 3);
     std::vector<RowId> rows;
+    rows.reserve(400);
     for (std::size_t i = 0; i < 400; ++i) {
         rows.push_back(st.append_vector({data.data() + i * 5, 5}, i));
     }
