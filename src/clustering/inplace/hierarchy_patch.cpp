@@ -189,6 +189,80 @@ bool split_node(ActiveState& s, NodeId m, std::vector<NodeId>& worklist, Counter
     return true;
 }
 
+// Retain exactly the primary paths from leaves to the root. An overlap edge
+// cannot keep an otherwise empty parent alive. Prune ancestors in the same pass
+// and compact in old ID order so sorted edges and deterministic ties survive.
+void prune_empty_nodes(Hierarchy& h) {
+    // Preserve routing edges where possible. A secondary child can change
+    // primary only when its current parent will still own at least one child.
+    std::vector<std::size_t> count(h.nodes.size());
+    for (const auto& node : h.nodes) {
+        if (node.primary != invalid_node) {
+            ++count[node.primary];
+        }
+    }
+    for (std::size_t i = 0; i < h.nodes.size(); ++i) {
+        if (h.nodes[i].level == 0 || count[i] != 0) {
+            continue;
+        }
+        for (NodeId child : h.nodes[i].children) {
+            auto& owner = h.nodes[child].primary;
+            if (count[owner] > 1) {
+                --count[owner];
+                owner = static_cast<NodeId>(i);
+                ++count[i];
+                break;
+            }
+        }
+    }
+    std::vector<NodeId> remap(h.nodes.size(), invalid_node);
+    std::size_t live = 0;
+    for (NodeId leaf : h.leaf_of) {
+        NodeId id = leaf;
+        while (id != invalid_node && remap[id] == invalid_node) {
+            remap[id] = id;
+            ++live;
+            id = h.nodes[id].primary;
+        }
+    }
+    if (live == h.nodes.size()) {
+        return;
+    }
+    NodeId next = 0;
+    for (auto& id : remap) {
+        if (id != invalid_node) {
+            id = next++;
+        }
+    }
+    const auto update_edges = [&](std::vector<NodeId>& edges) {
+        for (auto& id : edges) {
+            id = remap[id];
+        }
+        std::erase(edges, invalid_node);
+    };
+    for (std::size_t i = 0; i < h.nodes.size(); ++i) {
+        if (remap[i] == invalid_node) {
+            continue;
+        }
+        auto& node = h.nodes[i];
+        update_edges(node.parents);
+        update_edges(node.children);
+        if (node.primary != invalid_node) {
+            node.primary = remap[node.primary];
+        }
+        if (remap[i] != i) {
+            h.nodes[remap[i]] = std::move(node);
+        }
+    }
+    h.nodes.resize(live);
+    h.root = remap[h.root];
+    for (auto& leaf : h.leaf_of) {
+        if (leaf != invalid_node) {
+            leaf = remap[leaf];
+        }
+    }
+}
+
 void rebalance(ActiveState& s, std::vector<NodeId> worklist, Counters& counters) {
     Hierarchy& h = s.hierarchy;
     const std::size_t cap = std::size_t{2} * s.params().branching;
@@ -237,6 +311,7 @@ void hierarchy_on_split(ActiveState& s, PostingId a, PostingId b, Counters& coun
     std::vector<NodeId> worklist = h.nodes[la].parents;
     worklist.insert(worklist.end(), h.nodes[lb].parents.begin(), h.nodes[lb].parents.end());
     rebalance(s, std::move(worklist), counters);
+    prune_empty_nodes(h);
     hierarchy_export(s);
 }
 
@@ -254,6 +329,7 @@ void hierarchy_rebuild(ActiveState& s, Counters& counters) {
         attach(s, leaf, 1, counters);
         rebalance(s, h.nodes[leaf].parents, counters);
     }
+    prune_empty_nodes(h);
     hierarchy_export(s);
 }
 
@@ -323,16 +399,31 @@ Status hierarchy_check(const ActiveState& s) {
             std::adjacent_find(n.children.begin(), n.children.end()) != n.children.end()) {
             return fail("children not sorted/unique at " + std::to_string(i));
         }
+        bool has_owned_child = false;
         for (NodeId c : n.children) {
+            if (c >= h.nodes.size()) {
+                return fail("invalid child ID");
+            }
+            has_owned_child = has_owned_child || h.nodes[c].primary == id;
             const auto& cp = h.nodes[c].parents;
             if (h.nodes[c].level + 1 != n.level || !std::binary_search(cp.begin(), cp.end(), id)) {
                 return fail("child mirror/level at " + std::to_string(i));
             }
         }
+        if (n.level > 0 && !has_owned_child) {
+            return fail("empty owned child list at " + std::to_string(i));
+        }
+        if (id != h.root &&
+            std::find(n.parents.begin(), n.parents.end(), n.primary) == n.parents.end()) {
+            return fail("missing primary parent");
+        }
         if (id != h.root && (n.parents.empty() || n.parents.size() > 2)) {
             return fail("node with 0 or >2 parents " + std::to_string(i));
         }
         for (NodeId q : n.parents) {
+            if (q >= h.nodes.size()) {
+                return fail("invalid parent ID");
+            }
             const auto& qc = h.nodes[q].children;
             if (!std::binary_search(qc.begin(), qc.end(), id)) {
                 return fail("parent mirror at " + std::to_string(i));
@@ -375,6 +466,16 @@ Status hierarchy_check(const ActiveState& s) {
         return fail("invalid hierarchy export");
     }
     for (std::size_t l = 1; l < levels.size(); ++l) {
+        const auto offsets = levels[l].owned_children.offsets;
+        if (offsets.size() != levels[l].centroids.rows + 1 || offsets.front() != 0 ||
+            offsets.back() != levels[l].owned_children.entries.size()) {
+            return fail("invalid owned child offsets");
+        }
+        for (std::size_t i = 1; i < offsets.size(); ++i) {
+            if (offsets[i] <= offsets[i - 1]) {
+                return fail("empty or reversed owned child list in export");
+            }
+        }
         std::vector<unsigned> owners(levels[l - 1].centroids.rows);
         for (NodeId id : levels[l].owned_children.entries) {
             if (id >= owners.size() || ++owners[id] != 1) {

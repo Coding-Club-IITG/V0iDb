@@ -42,7 +42,7 @@ struct SplitEvent {
     PostingId child_b = invalid_posting;   // new posting
     std::vector<RowId> old_owned;          // owned(s) before the split, sorted
     std::vector<RowId> old_nearest_of;     // R[s] before the split, sorted
-    std::vector<OverlapEntry> old_overlap; // s's posting-side overlap list, sorted by row
+    std::vector<RowId> old_overlap_rows; // s's posting-side overlap list, sorted by row
 };
 
 struct RepairOptions {

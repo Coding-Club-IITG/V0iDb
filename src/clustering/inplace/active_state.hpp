@@ -17,6 +17,7 @@
 
 #include "vdb/config.hpp"
 #include "vdb/routing.hpp"
+#include "vdb/segment.hpp"
 #include "vdb/status.hpp"
 #include "vdb/types.hpp"
 
@@ -60,11 +61,16 @@ struct VectorState {
 struct Posting {
     std::vector<float> centroid;       // stride floats, zero padded
     std::vector<RowId> owned;          // sorted ascending
-    std::vector<OverlapEntry> overlap; // posting-side mirror of VectorState::overlap, by row
+    std::vector<RowId> overlap_rows;
+    std::vector<CentroidDistance> overlap_distances;
     std::vector<RowId> nearest_of;     // reverse index R[p]: rows whose nearest is p, sorted
     CentroidDistance radius_sq = 0;    // exact max over owned of d(x, centroid) (I4)
     std::uint64_t generation = 0;      // bumped every time this posting splits
     std::size_t soft_cap_until = 0;    // do not retry a failed split until owned > this
+
+    void append_overlap(OverlapEntry entry);
+    // Borrowed spans require the caller to hold the active segment read lock.
+    [[nodiscard]] PostingView view(PostingId id) const noexcept;
 };
 
 struct HierarchyNode {
@@ -76,7 +82,7 @@ struct HierarchyNode {
     std::uint32_t level = 0;             // 0 = leaf
 };
 
-// Mutable routing hierarchy. NodeIds are stable indices; nodes are never removed.
+// Mutable routing hierarchy. Posting IDs are stable. Internal IDs are snapshot-local.
 // export_view() lays it out as the routing::HierarchyView the static team's descent reads.
 struct Hierarchy {
     std::vector<HierarchyNode> nodes;

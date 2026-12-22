@@ -104,7 +104,8 @@ class Repairer {
         }
         const Posting& a = st_.postings[ev_.child_a];
         const Posting& b = st_.postings[ev_.child_b];
-        if (!a.overlap.empty() || !b.overlap.empty() || !a.nearest_of.empty() ||
+        if (!a.overlap_rows.empty() || !b.overlap_rows.empty() || !a.overlap_distances.empty() ||
+            !b.overlap_distances.empty() || !a.nearest_of.empty() ||
             !b.nearest_of.empty()) {
             return {StatusCode::failed_precondition,
                     "repair: children must start with empty lists"};
@@ -154,10 +155,10 @@ class Repairer {
         }
         stats_.d_rows = sd_rows_.size() - stats_.s_rows;
 
-        for (const OverlapEntry& e : ev_.old_overlap) {
-            if (!marked(e.row)) {
-                mark(e.row, kV);
-                v_rows_.push_back(e.row);
+        for (RowId row : ev_.old_overlap_rows) {
+            if (!marked(row)) {
+                mark(row, kV);
+                v_rows_.push_back(row);
             }
         }
         stats_.v_rows = v_rows_.size();
@@ -302,6 +303,25 @@ class Repairer {
         std::vector<Scored> cands;
         route(st_, x, opt_.routing, cands, out.counters);
         ensure_candidate(st_, x, owner, cands, out.counters); // d1 <= d(x, owner) always
+        if (opt_.routing.mode == RoutingMode::beam) {
+            // The old slot now holds A. Never reuse its pre-split distance.
+            ensure_candidate(st_, x, ev_.child_a, cands, out.counters);
+            ensure_candidate(st_, x, ev_.child_b, cands, out.counters);
+            cands.reserve(cands.size() + st_.rows[r].overlap.size());
+            for (const auto& entry : st_.rows[r].overlap) {
+                if (entry.posting != ev_.removed) {
+                    cands.push_back({entry.posting, entry.distance});
+                }
+            }
+            // Unchanged postings have identical cached and routed distances.
+            std::sort(cands.begin(), cands.end(), [](const Scored& lhs, const Scored& rhs) {
+                return closer(lhs.distance, lhs.posting, rhs.distance, rhs.posting);
+            });
+            const auto same_posting = [](const Scored& lhs, const Scored& rhs) {
+                return lhs.posting == rhs.posting;
+            };
+            cands.erase(std::unique(cands.begin(), cands.end(), same_posting), cands.end());
+        }
         RowUpdate u;
         u.row = r;
         u.next.owner = owner;
@@ -439,44 +459,57 @@ class Repairer {
 
     Status apply_overlap(const std::vector<OverlapDelta>& od) {
         std::size_t g = 0;
-        std::vector<OverlapEntry> merged;
+        std::vector<RowId> rows;
+        std::vector<CentroidDistance> distances;
         while (g < od.size()) {
             const PostingId p = od[g].posting;
             std::size_t e = g;
             while (e < od.size() && od[e].posting == p) {
                 ++e;
             }
-            auto& list = st_.postings[p].overlap;
-            merged.clear();
-            merged.reserve(list.size() + (e - g));
+            auto& post = st_.postings[p];
+            auto& list = post.overlap_rows;
+            if (list.size() != post.overlap_distances.size()) {
+                return broken("misaligned overlap arrays");
+            }
+            rows.clear();
+            distances.clear();
+            rows.reserve(list.size() + (e - g));
+            distances.reserve(list.size() + (e - g));
+            const auto keep = [&](std::size_t index) {
+                rows.push_back(list[index]);
+                distances.push_back(post.overlap_distances[index]);
+            };
             std::size_t i = 0;
             std::size_t k = g;
             while (i < list.size() || k < e) {
                 if (k < e && od[k].add == 0) { // removal: must match the next equal row
-                    while (i < list.size() && list[i].row < od[k].row) {
-                        merged.push_back(list[i++]);
+                    while (i < list.size() && list[i] < od[k].row) {
+                        keep(i++);
                     }
-                    if (i == list.size() || list[i].row != od[k].row) {
+                    if (i == list.size() || list[i] != od[k].row) {
                         return broken("posting " + std::to_string(p) + " lacks row " +
                                       std::to_string(od[k].row));
                     }
                     ++i;
                     ++k;
                 } else if (k < e) { // addition
-                    while (i < list.size() && list[i].row < od[k].row) {
-                        merged.push_back(list[i++]);
+                    while (i < list.size() && list[i] < od[k].row) {
+                        keep(i++);
                     }
-                    if (i < list.size() && list[i].row == od[k].row) {
+                    if (i < list.size() && list[i] == od[k].row) {
                         return broken("posting " + std::to_string(p) + " already lists row " +
                                       std::to_string(od[k].row));
                     }
-                    merged.push_back({od[k].row, od[k].distance});
+                    rows.push_back(od[k].row);
+                    distances.push_back(od[k].distance);
                     ++k;
                 } else {
-                    merged.push_back(list[i++]);
+                    keep(i++);
                 }
             }
-            list.swap(merged);
+            list.swap(rows);
+            post.overlap_distances.swap(distances);
             g = e;
         }
         return {};

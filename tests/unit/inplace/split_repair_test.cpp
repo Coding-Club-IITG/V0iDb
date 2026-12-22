@@ -6,6 +6,7 @@
 #include "support/inplace_support.hpp"
 
 #include "centroid_distance.hpp"
+#include "segment_aux.hpp"
 
 #include <gtest/gtest.h>
 
@@ -539,6 +540,80 @@ TEST(Determinism, IdenticalAtEveryThreadCountAndGrain) {
 // ------------------------------------------------------------------------------------------------
 // 6. Production mode: beam routing. Consistency must hold; miss rate is measured and reported.
 // ------------------------------------------------------------------------------------------------
+TEST(BeamMode, KeepsKnownOverlapsOutsideBeam) {
+    ActiveState st(make_params(1));
+    // A displaced row needs both unchanged overlaps when the old nearest moves away.
+    bulk_load(st, {{50}, {130}, {100}, {0}, {111}, {112}}, {{90}, {0}, {111}, {112}},
+              {0, 0, 1, 1, 2, 3});
+    SplitOptions options;
+    options.repair.routing = {RoutingMode::beam, 1};
+    SplitReport report;
+    Counters counters;
+    ASSERT_TRUE(split_and_repair(st, 0, options, report, counters).ok());
+    ASSERT_EQ(st.rows[2].nearest, 2U);
+    ASSERT_EQ(st.rows[2].overlap.size(), 2U);
+    ASSERT_EQ(st.rows[2].overlap[1].posting, 3U);
+    ASSERT_EQ(check_consistency(st), "");
+}
+
+TEST(BeamMode, ReplacesStaleZeroDistanceAndKeepsBothChildren) {
+    ActiveState st(make_params(1));
+    bulk_load(st, {{80}, {120}, {100}, {0}}, {{100}, {0}}, {0, 0, 1, 1});
+    SplitOptions options;
+    options.repair.routing = {RoutingMode::beam, 1};
+    SplitReport report;
+    Counters counters;
+    ASSERT_TRUE(split_and_repair(st, 0, options, report, counters).ok());
+    ASSERT_EQ(st.rows[2].d1, 400.0F);
+    ASSERT_EQ(st.rows[2].nearest, 0U);
+    ASSERT_EQ(st.rows[2].overlap.size(), 2U);
+    ASSERT_EQ(compare_full(st), "");
+}
+
+TEST(PostingLayout, BorrowsParallelArraysAfterRepair) {
+    ActiveState st(make_params(1));
+    bulk_load(st, {{80}, {120}, {100}, {0}}, {{100}, {0}}, {0, 0, 1, 1});
+    SplitReport report;
+    Counters counters;
+    ASSERT_TRUE(split_and_repair(st, 0, {}, report, counters).ok());
+    const auto& post = st.postings[0];
+    const auto view = post.view(0);
+    ASSERT_EQ(view.overlap_rows.size(), 1U);
+    ASSERT_EQ(view.overlap_distances.size(), 1U);
+    EXPECT_EQ(view.overlap_rows.data(), post.overlap_rows.data());
+    EXPECT_EQ(view.overlap_distances.data(), post.overlap_distances.data());
+    EXPECT_EQ(view.overlap_rows.front(), 2U);
+    EXPECT_EQ(view.overlap_distances.front(), 400.0F);
+    EXPECT_EQ(view.owned.data(), post.owned.data());
+    EXPECT_EQ(view.centroid.data(), post.centroid.data());
+}
+
+TEST(Hierarchy, RejectsEmptyOwnedNode) {
+    ActiveState st(make_params(1));
+    bulk_load(st, {{0}, {1}}, {{0}, {1}}, {0, 1});
+    auto& h = st.hierarchy;
+    const auto extra = static_cast<NodeId>(h.nodes.size());
+    h.nodes.push_back(h.nodes[h.root]);
+    auto& duplicate = h.nodes.back();
+    duplicate.children = {h.leaf_of[0]};
+    h.nodes[h.leaf_of[0]].parents.push_back(extra);
+    const auto root = static_cast<NodeId>(h.nodes.size());
+    HierarchyNode parent;
+    parent.level = 2;
+    parent.centroid = duplicate.centroid;
+    parent.children = {h.root, extra};
+    for (auto id : parent.children) {
+        h.nodes[id].primary = root;
+        h.nodes[id].parents = {root};
+    }
+    h.nodes.push_back(parent);
+    h.root = root;
+    hierarchy_export(st);
+    EXPECT_FALSE(hierarchy_check(st).ok());
+    const auto view = h.view();
+    EXPECT_FALSE(segment_io::encode_hierarchy(view, view.levels.front().centroids).ok());
+}
+
 TEST(BeamMode, ConsistentAndMissRateMeasured) {
     const std::uint32_t dim = 32;
     const std::size_t n = env_size("VDB_GATE_N", 10000) * 2;
@@ -599,7 +674,14 @@ TEST(Hierarchy, FullBeamReachesEveryPostingWithExactDistances) {
     Counters c;
     SplitReport rep;
     for (std::size_t i = 0; i < n; ++i) {
+        const auto before = st.posting_count();
         ASSERT_TRUE(stub_insert(st, {data.data() + i * dim, dim}, i, opt, rep, c).ok());
+        if (before != st.posting_count()) {
+            ASSERT_TRUE(hierarchy_check(st).ok());
+            const auto view = st.hierarchy.view();
+            auto encoded = segment_io::encode_hierarchy(view, view.levels.front().centroids);
+            ASSERT_TRUE(encoded.ok()) << "insert " << i << " " << encoded.status().message();
+        }
     }
     const Status h = hierarchy_check(st);
     ASSERT_TRUE(h.ok()) << h.message();
@@ -740,7 +822,7 @@ TEST(Errors, CorruptedMirrorIsDetected) {
         PostingId victim = invalid_posting;
         for (int t = 0; t < 100 && victim == invalid_posting; ++t) {
             const auto q = static_cast<PostingId>(rng.below(st.posting_count()));
-            if (!st.postings[q].overlap.empty() && st.postings[q].owned.size() > 4) {
+            if (!st.postings[q].overlap_rows.empty() && st.postings[q].owned.size() > 4) {
                 victim = q;
             }
         }
@@ -750,10 +832,10 @@ TEST(Errors, CorruptedMirrorIsDetected) {
         ++trials;
         // Drop one mirror entry. Skip rows whose nearest is the victim: they are rescored in
         // full and the victim's list is discarded, so that corruption heals by design.
-        auto& list = st.postings[victim].overlap;
+        auto& list = st.postings[victim].overlap_rows;
         std::vector<std::size_t> eligible;
         for (std::size_t i = 0; i < list.size(); ++i) {
-            if (st.rows[list[i].row].nearest != victim) {
+            if (st.rows[list[i]].nearest != victim) {
                 eligible.push_back(i);
             }
         }
@@ -761,8 +843,10 @@ TEST(Errors, CorruptedMirrorIsDetected) {
             --trials;
             continue;
         }
-        list.erase(list.begin() +
-                   static_cast<std::ptrdiff_t>(eligible[rng.below(eligible.size())]));
+        const auto index = static_cast<std::ptrdiff_t>(eligible[rng.below(eligible.size())]);
+        list.erase(list.begin() + index);
+        auto& distances = st.postings[victim].overlap_distances;
+        distances.erase(distances.begin() + index);
         const Status s = split_and_repair(st, victim, opt.split, rep, c);
         if (!s.ok() || !compare_full(st).empty()) {
             ++detected;

@@ -103,13 +103,14 @@ std::string compare_full(const ActiveState& st) {
     for (std::size_t p = 0; p < st.posting_count(); ++p) {
         const Posting& post = st.postings[p];
         const auto& want = e.posting_overlap[p];
-        bool same = post.overlap.size() == want.size();
+        bool same = post.overlap_rows.size() == post.overlap_distances.size() &&
+                    post.overlap_rows.size() == want.size();
         for (std::size_t i = 0; same && i < want.size(); ++i) {
-            same = post.overlap[i].row == want[i].row &&
-                   same_bits(post.overlap[i].distance, want[i].distance);
+            same = post.overlap_rows[i] == want[i].row &&
+                   same_bits(post.overlap_distances[i], want[i].distance);
         }
         if (!same) {
-            o << "posting-side overlap list of " << p << " differs (" << post.overlap.size()
+            o << "posting-side overlap list of " << p << " differs (" << post.overlap_rows.size()
               << " vs " << want.size() << ")";
             return o.str();
         }
@@ -192,10 +193,11 @@ std::string check_consistency(const ActiveState& st) {
             o << "R[" << p << "] does not mirror row nearest";
             return o.str();
         }
-        bool same = post.overlap.size() == pov[p].size();
+        bool same = post.overlap_rows.size() == post.overlap_distances.size() &&
+                    post.overlap_rows.size() == pov[p].size();
         for (std::size_t i = 0; same && i < pov[p].size(); ++i) {
-            same = post.overlap[i].row == pov[p][i].row &&
-                   same_bits(post.overlap[i].distance, pov[p][i].distance);
+            same = post.overlap_rows[i] == pov[p][i].row &&
+                   same_bits(post.overlap_distances[i], pov[p][i].distance);
         }
         if (!same) {
             o << "posting-side overlap of " << p << " does not mirror rows";
@@ -237,9 +239,9 @@ std::uint64_t state_hash(const ActiveState& st) {
         for (RowId r : p.owned) {
             mix(r);
         }
-        for (const auto& e : p.overlap) {
-            mix(e.row);
-            mixf(e.distance);
+        for (std::size_t i = 0; i < p.overlap_rows.size(); ++i) {
+            mix(p.overlap_rows[i]);
+            mixf(p.overlap_distances[i]);
         }
         for (RowId r : p.nearest_of) {
             mix(r);
@@ -318,7 +320,7 @@ Status stub_insert(ActiveState& st, std::span<const std::uint8_t> vector, VecId 
     std::sort(v.overlap.begin(), v.overlap.end(),
               [](const VecOverlap& a, const VecOverlap& b) { return a.posting < b.posting; });
     for (const VecOverlap& e : v.overlap) {
-        st.postings[e.posting].overlap.push_back({r, e.distance}); // r is the largest row
+        st.postings[e.posting].append_overlap({r, e.distance}); // r is the largest row
     }
     st.postings[v.nearest].nearest_of.push_back(r);
     Posting& own = st.postings[owner];
@@ -349,7 +351,9 @@ void bulk_load(ActiveState& st, const std::vector<std::vector<std::uint8_t>>& ve
     }
     for (std::size_t p = 0; p < centroids.size(); ++p) {
         st.postings[p].owned = std::move(e.owned[p]);
-        st.postings[p].overlap = std::move(e.posting_overlap[p]);
+        for (const auto& entry : e.posting_overlap[p]) {
+            st.postings[p].append_overlap(entry);
+        }
         st.postings[p].nearest_of = std::move(e.nearest_of[p]);
         st.postings[p].radius_sq = e.radius_sq[p];
     }

@@ -43,8 +43,8 @@ add_executable(vdb_inplace_tests
     unit/inplace/split_repair_test.cpp
     unit/inplace/support/inplace_support.cpp)
 target_include_directories(vdb_inplace_tests PRIVATE unit/inplace)
-target_link_libraries(vdb_inplace_tests PRIVATE vdb_inplace vdb_build_options Threads::Threads
-    GTest::gtest_main)
+target_link_libraries(vdb_inplace_tests PRIVATE vdb_inplace vdb::formats vdb_build_options
+    Threads::Threads GTest::gtest_main)
 if(TARGET vdb::routing)
     target_link_libraries(vdb_inplace_tests PRIVATE vdb::routing)
     target_compile_definitions(vdb_inplace_tests PRIVATE VDB_INPLACE_CHECK_ROUTING)

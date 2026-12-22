@@ -1,6 +1,7 @@
 #include "active_state.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -58,6 +59,20 @@ RowId ActiveState::append_vector(std::span<const std::uint8_t> vector, VecId id)
     scratch_stamp.push_back(0);
     scratch_role.push_back(0);
     return r;
+}
+
+void Posting::append_overlap(OverlapEntry entry) {
+    overlap_rows.push_back(entry.row);
+    try {
+        overlap_distances.push_back(entry.distance);
+    } catch (...) {
+        overlap_rows.pop_back();
+        throw;
+    }
+}
+
+PostingView Posting::view(PostingId id) const noexcept {
+    return {id, centroid, owned, overlap_rows, overlap_distances, std::sqrt(radius_sq)};
 }
 
 PostingId ActiveState::add_posting(std::span<const float> centroid) {

@@ -6,7 +6,7 @@ Branch `inplace/split-repair`. Implements the split-repair design note (draft, s
 with **Option A (frozen centroids)**, which is still waiting on sign-off (see "Decisions").
 
 The module is tested in isolation. Production insert and centroid policy still need integration.
-The updated patch targets ronits2407/V0iDb. Use the patch instead of copying complete CMake files.
+The split tests link vdb::formats to check the same hierarchy encoder used by the segment writer.
 The hierarchy exports level-local child IDs, separate owned and overlap CSR arrays, and posting IDs at level zero.
 The view borrows storage from the current snapshot. Hold the active segment read lock while using it.
 When vdb::routing is available, the full-beam test also exercises routing::descend on the exported levels.
@@ -78,6 +78,19 @@ most once more if the child is still over the cap.
 | V | rows in `s`'s overlap list `\ (S∪D)` | drop `s`, compute 2 distances, apply the decrease rule |
 | C | owned rows of filter-admitted postings `\ (S∪D∪V)` | compute 2 distances, apply the decrease rule |
 
+**Beam rescore.** For S and D, combine the beam with the owner, both split children and
+the stored non-owner memberships. The old slot has a new centroid, so discard its old
+distance. Frozen centroids make the remaining cached distances valid. Sort and deduplicate
+before selecting the nearest posting. A posting outside this union can still be missed.
+
+**Hierarchy and sealing.** After rebalancing, a parent that lost its last owned child can
+promote a secondary child if its primary parent owns at least two. Keep only ancestors on
+primary paths from the leaves and rebuild both directions of any remapped edges. This pass
+is linear in the hierarchy size. Posting IDs survive compaction. Internal node IDs can change
+after a split, so callers must reacquire the hierarchy under the read guard. Use the exact
+level-zero centroid block from this view as the posting centroid block when encoding.
+The hierarchy audit and encoder require a nonempty owned list for every internal node.
+
 **Decrease rule:** `(d1, nearest) = lexmin((d1, nearest), (da, a), (db, b))`. Then keep the stored
 entries with `d ≤ f·d1`, and add `a`/`b` when they qualify. No other distances are needed.
 
@@ -95,12 +108,16 @@ Output is identical for any pool, thread count and grain (tested).
 **Insert-side contract.** For repair to stay exact, insert must:
 - route, then set `owner`, `nearest`, `d1` and an `overlap` that is sorted by posting id and
   excludes the owner;
-- mirror it: append `(row, d)` to each overlap posting's list, append `row` to `R[nearest]`
+- call `postings[p].append_overlap({row, d})` for each overlap, then append `row` to `R[nearest]`
   and `owned[owner]` (rows are increasing, so appends stay sorted);
 - raise the radius only, and never move the centroid;
 - call `split_and_repair` when `needs_split(state, owner)`.
 
-`tests/unit/inplace/support/inplace_support.cpp::stub_insert` is a 60-line reference of exactly that.
+The insert example is `stub_insert` in `tests/unit/inplace/support/inplace_support.cpp`.
+Posting-side `overlap_rows` and `overlap_distances` have the same length and share row order.
+The per-vector list is unchanged. After validating the posting ID, a read guard can return
+`state.postings[p].view(p)` directly. All spans borrow memory until the guard expires.
+Distances stay squared and the view reports an unsquared radius.
 
 ## 4. Tests
 

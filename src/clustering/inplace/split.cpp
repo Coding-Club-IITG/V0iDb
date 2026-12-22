@@ -161,10 +161,11 @@ Status split_once(ActiveState& st, PostingId p, const SplitOptions& opt, SplitRe
         Posting& post = st.postings[p];
         ev.old_owned = std::move(post.owned);
         ev.old_nearest_of = std::move(post.nearest_of);
-        ev.old_overlap = std::move(post.overlap);
+        ev.old_overlap_rows = std::move(post.overlap_rows);
         post.owned = std::move(tm.a_rows);
         post.nearest_of.clear();
-        post.overlap.clear();
+        post.overlap_rows.clear();
+        post.overlap_distances.clear();
         post.centroid = std::move(tm.a_centroid);
         post.radius_sq = tm.a_radius_sq;
         post.generation += 1;
