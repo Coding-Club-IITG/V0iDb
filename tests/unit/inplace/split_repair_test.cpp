@@ -26,12 +26,27 @@ using namespace vdb;
 using namespace vdb::inplace;
 using namespace vdb::inplace::test;
 
+std::string read_env(const char* name) {
+#ifdef _MSC_VER
+    char* raw = nullptr;
+    std::size_t length = 0;
+    if (_dupenv_s(&raw, &length, name) != 0 || raw == nullptr) {
+        return {};
+    }
+    const std::unique_ptr<char, decltype(&std::free)> value(raw, &std::free);
+    return std::string(value.get());
+#else
+    const char* value = std::getenv(name);
+    return value == nullptr ? std::string{} : std::string(value);
+#endif
+}
+
 std::size_t env_size(const char* name, std::size_t fallback) {
-    const char* v = std::getenv(name);
-    if (v == nullptr || *v == '\0') {
+    const auto v = read_env(name);
+    if (v.empty()) {
         return fallback;
     }
-    return static_cast<std::size_t>(std::strtoull(v, nullptr, 10));
+    return static_cast<std::size_t>(std::strtoull(v.c_str(), nullptr, 10));
 }
 
 bool same_state(const VectorState& a, const VectorState& b) {
@@ -147,9 +162,9 @@ TEST(RepairGate, EquivalentToFullRecomputeAfterEverySplit) {
     Params p = make_params(dim);
     // Scaled so that roughly a tenth of inserts are displaced, like the measured 11%: the D set
     // (displaced vectors whose nearest splits) must be exercised by the gate.
-    const char* lam = std::getenv("VDB_GATE_LAMBDA");
+    const auto lam = read_env("VDB_GATE_LAMBDA");
     p.capacity_weight =
-        (lam != nullptr ? std::strtof(lam, nullptr) : 0.3F) * typical_sq_distance(data, dim);
+        (lam.empty() ? 0.3F : std::strtof(lam.c_str(), nullptr)) * typical_sq_distance(data, dim);
     ActiveState st(p);
     InsertOptions opt;
     Counters counters;
@@ -280,7 +295,7 @@ TEST(Constructed, R1RegressionProbeFoundOnlyThroughFilter) {
         vecs.push_back(polar({98.0 + i, 100}));
         owners.push_back(1);
     }
-    const RowId probe = vecs.size();
+    const RowId probe = static_cast<RowId>(vecs.size());
     vecs.push_back(polar({65, 100}));
     owners.push_back(1);
     // posting 2: Q at 95 degrees, in the probe's overlap before the split.
@@ -357,7 +372,7 @@ TEST(Constructed, DisplacedVectorWhoseNearestSplits) {
     owners.push_back(1);
     vecs.push_back(polar({60, 99}));
     owners.push_back(2);
-    const RowId y = vecs.size();
+    const RowId y = static_cast<RowId>(vecs.size());
     vecs.push_back({128, 150}); // displaced: owned by posting 1, nearest is posting 0
     owners.push_back(1);
     bulk_load(st, vecs, cents, owners);
@@ -394,7 +409,7 @@ TEST(Constructed, VectorReachedOnlyThroughOverlapList) {
         vecs.push_back({100, static_cast<std::uint8_t>(126 + i)});
         owners.push_back(0);
     }
-    const RowId z = vecs.size();
+    const RowId z = static_cast<RowId>(vecs.size());
     vecs.push_back({119, 128}); // nearest posting 1 (d^2=361); s at d^2=441 <= 1.44*361
     owners.push_back(1);
     vecs.push_back({100, 120});
@@ -557,7 +572,7 @@ TEST(BeamMode, ConsistentAndMissRateMeasured) {
     std::vector<Scored> ex;
     std::vector<Scored> bm;
     for (std::size_t s = 0; s < samples; ++s) {
-        const RowId r = rng.below(st.row_count());
+        const RowId r = static_cast<RowId>(rng.below(st.row_count()));
         route(st, st.row(r), {RoutingMode::exhaustive, 0}, ex, c);
         route(st, st.row(r), opt.routing, bm, c);
         miss1 += (bm.empty() || bm[0].posting != ex[0].posting) ? 1 : 0;

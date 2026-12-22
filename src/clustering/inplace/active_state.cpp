@@ -1,6 +1,8 @@
 #include "active_state.hpp"
 
 #include <algorithm>
+#include <limits>
+#include <stdexcept>
 #include <string>
 
 namespace vdb::inplace {
@@ -42,7 +44,11 @@ ActiveState::ActiveState(const Params& params) : params_(params) {
 }
 
 RowId ActiveState::append_vector(std::span<const std::uint8_t> vector, VecId id) {
-    const RowId r = ids_.size();
+    // The segment row count must remain below 2^32.
+    if (ids_.size() >= std::numeric_limits<RowId>::max()) {
+        throw std::length_error("active segment row limit reached");
+    }
+    const RowId r = static_cast<RowId>(ids_.size());
     const auto offset = vectors_.size();
     vectors_.resize(offset + stride_, 0);
     std::copy_n(vector.begin(), std::min<std::size_t>(vector.size(), params_.dimension),
