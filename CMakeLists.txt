@@ -40,6 +40,17 @@ add_library(vdb_api STATIC src/api/config.cpp)
 add_library(vdb::api ALIAS vdb_api)
 target_link_libraries(vdb_api PUBLIC vdb_contracts vdb_sanitizers PRIVATE vdb_build_options)
 
+# In-place clustering (active segment): split, repair, hierarchy_patch and the shared state.
+add_library(vdb_inplace STATIC
+    src/clustering/inplace/active_state.cpp
+    src/clustering/inplace/router.cpp
+    src/clustering/inplace/hierarchy_patch.cpp
+    src/clustering/inplace/split.cpp
+    src/clustering/inplace/repair.cpp)
+add_library(vdb::inplace ALIAS vdb_inplace)
+target_include_directories(vdb_inplace PUBLIC "${PROJECT_SOURCE_DIR}/src/clustering/inplace")
+target_link_libraries(vdb_inplace PUBLIC vdb_contracts vdb_sanitizers PRIVATE vdb_build_options)
+
 add_library(vdb_internals STATIC
     src/internals/binary_encoding.cpp
     src/internals/mapped_file.cpp
