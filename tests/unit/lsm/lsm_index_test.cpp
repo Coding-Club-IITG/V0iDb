@@ -22,18 +22,23 @@ using test::FakeMutableSegment;
 using test::FakeWal;
 using test::ManualExecutor;
 
-// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
-Config make_config(std::uint32_t dim = 4, std::uint64_t seal_threshold = 3,
-                   Durability durability = Durability::sync_on_write,
-                   Backpressure backpressure = Backpressure::reject_inserts,
-                   std::uint32_t merge_factor = 2, std::uint32_t max_pending = 1) {
+struct TestConfigOptions {
+    std::uint32_t dim = 4;
+    std::uint64_t seal_threshold = 3;
+    Durability durability = Durability::sync_on_write;
+    Backpressure backpressure = Backpressure::reject_inserts;
+    std::uint32_t merge_factor = 2;
+    std::uint32_t max_pending_merges = 1;
+};
+
+Config make_config(const TestConfigOptions& opts = {}) {
     Config cfg;
-    cfg.dimension = dim;
-    cfg.seal_threshold = seal_threshold;
-    cfg.durability = durability;
-    cfg.backpressure = backpressure;
-    cfg.merge_factor = merge_factor;
-    cfg.max_pending_merges = max_pending;
+    cfg.dimension = opts.dim;
+    cfg.seal_threshold = opts.seal_threshold;
+    cfg.durability = opts.durability;
+    cfg.backpressure = opts.backpressure;
+    cfg.merge_factor = opts.merge_factor;
+    cfg.max_pending_merges = opts.max_pending_merges;
     cfg.foreground_threads = 1;
     cfg.background_threads = 1;
     return cfg;
@@ -137,7 +142,7 @@ TEST(LsmIndexValidationTest, RejectsMissingDependenciesAndBadConfig) {
 }
 
 TEST(LsmIndexValidationTest, RejectsInvalidInsertAndBatchInputsWithoutMutation) {
-    Config cfg = make_config(4, 3);
+    Config cfg = make_config({.dim = 4, .seal_threshold = 3});
     cfg.metadata_size_cap = 2;
     auto h = Harness::create(cfg);
 
@@ -172,8 +177,12 @@ TEST(LsmIndexValidationTest, RejectsInvalidInsertAndBatchInputsWithoutMutation) 
 }
 
 TEST(LsmIndexLifecycleTest, ThresholdBoundaryAndBatchAcrossMultipleSeals) {
-    auto h = Harness::create(
-        make_config(4, 3, Durability::sync_on_write, Backpressure::reject_inserts, 2, 2));
+    auto h = Harness::create(make_config({.dim = 4,
+                                          .seal_threshold = 3,
+                                          .durability = Durability::sync_on_write,
+                                          .backpressure = Backpressure::reject_inserts,
+                                          .merge_factor = 2,
+                                          .max_pending_merges = 2}));
 
     // Insert 2 vectors (< threshold 3): active only, no seal.
     ASSERT_TRUE(h.index->insert(make_vec(4, 1), 1, make_meta("m1")).ok());
@@ -234,15 +243,16 @@ TEST(LsmIndexDurabilityTest, SealPersistenceControlsTruncationAndExplicitFlush) 
     bool fail_persist = false;
     Lsn persisted_lsn = 0;
 
-    auto h = Harness::create(make_config(4, 2, Durability::explicit_flush), false,
-                             [&](const SealCommit& commit) -> Status {
-                                 persist_called = true;
-                                 persisted_lsn = commit.sealed_through_lsn;
-                                 if (fail_persist) {
-                                     return {StatusCode::io_error, "manifest write failed"};
-                                 }
-                                 return {};
-                             });
+    auto h = Harness::create(
+        make_config({.dim = 4, .seal_threshold = 2, .durability = Durability::explicit_flush}),
+        false, [&](const SealCommit& commit) -> Status {
+            persist_called = true;
+            persisted_lsn = commit.sealed_through_lsn;
+            if (fail_persist) {
+                return {StatusCode::io_error, "manifest write failed"};
+            }
+            return {};
+        });
 
     ASSERT_TRUE(h.index->insert(make_vec(4, 1), 1).ok());
     // explicit_flush must not flush on insert.
@@ -273,7 +283,8 @@ TEST(LsmIndexDurabilityTest, SealPersistenceControlsTruncationAndExplicitFlush) 
 }
 
 TEST(LsmIndexDurabilityTest, DistinguishesWalAppendFailureFromPostAppendFailure) {
-    auto h = Harness::create(make_config(4, 5, Durability::sync_on_write));
+    auto h = Harness::create(
+        make_config({.dim = 4, .seal_threshold = 5, .durability = Durability::sync_on_write}));
 
     // Append failure leaves index healthy (unpoisoned).
     h.wal->fail_next_append();
@@ -288,14 +299,15 @@ TEST(LsmIndexDurabilityTest, DistinguishesWalAppendFailureFromPostAppendFailure)
     EXPECT_EQ(h.index->insert(make_vec(4, 3), 3).code(), StatusCode::io_error);
 
     // Mutable insert failure after successful append also poisons index.
-    auto h2 = Harness::create(make_config(4, 5, Durability::sync_on_write));
+    auto h2 = Harness::create(
+        make_config({.dim = 4, .seal_threshold = 5, .durability = Durability::sync_on_write}));
     h2.created_mutables[0]->set_fail_insert(true);
     EXPECT_EQ(h2.index->insert(make_vec(4, 1), 1).code(), StatusCode::io_error);
     EXPECT_TRUE(h2.index->is_poisoned());
 }
 
 TEST(LsmIndexDeleteTest, DuplicateTombstonedRejectedUntilPhysicalReclamation) {
-    auto h = Harness::create(make_config(4, 2));
+    auto h = Harness::create(make_config({.dim = 4, .seal_threshold = 2}));
 
     EXPECT_EQ(h.index->remove(999).code(), StatusCode::not_found);
     ASSERT_TRUE(h.index->insert(make_vec(4, 1), 1, make_meta("a")).ok());
@@ -321,7 +333,7 @@ TEST(LsmIndexDeleteTest, DuplicateTombstonedRejectedUntilPhysicalReclamation) {
 }
 
 TEST(LsmIndexDeleteTest, DeleteDuringInFlightMergeRemainsEffective) {
-    auto h = Harness::create(make_config(4, 2));
+    auto h = Harness::create(make_config({.dim = 4, .seal_threshold = 2}));
 
     ASSERT_TRUE(h.index->insert(make_vec(4, 1), 1).ok());
     ASSERT_TRUE(h.index->insert(make_vec(4, 2), 2).ok()); // Seal 1.
@@ -359,7 +371,7 @@ TEST(LsmIndexDeleteTest, DeleteDuringInFlightMergeRemainsEffective) {
 }
 
 TEST(LsmIndexDeleteTest, EmptyReplacementMergeDropsFullyTombstonedInputs) {
-    auto h = Harness::create(make_config(4, 2));
+    auto h = Harness::create(make_config({.dim = 4, .seal_threshold = 2}));
 
     ASSERT_TRUE(h.index->insert(make_vec(4, 1), 1).ok());
     ASSERT_TRUE(h.index->insert(make_vec(4, 2), 2).ok());
@@ -385,8 +397,13 @@ TEST(LsmIndexDeleteTest, EmptyReplacementMergeDropsFullyTombstonedInputs) {
 
 TEST(LsmIndexMergeFailureTest, InlineExecutionSubmitFailureAndPreVsPostCommit) {
     // Inline synchronous completion must not deadlock and must cascade carries iteratively.
-    auto h_inline = Harness::create(
-        make_config(4, 1, Durability::sync_on_write, Backpressure::reject_inserts, 2, 1), true);
+    auto h_inline = Harness::create(make_config({.dim = 4,
+                                                 .seal_threshold = 1,
+                                                 .durability = Durability::sync_on_write,
+                                                 .backpressure = Backpressure::reject_inserts,
+                                                 .merge_factor = 2,
+                                                 .max_pending_merges = 1}),
+                                    true);
     for (VecId id = 1; id <= 4; ++id) {
         ASSERT_TRUE(h_inline.index->insert(make_vec(4, static_cast<std::uint8_t>(id)), id).ok());
     }
@@ -396,7 +413,7 @@ TEST(LsmIndexMergeFailureTest, InlineExecutionSubmitFailureAndPreVsPostCommit) {
     EXPECT_EQ(entries[0].level, 2U); // 4 seals at T=2 -> single L2 segment.
 
     // Submit failure retains originals, releases reservations, records status, retries cleanly.
-    auto h = Harness::create(make_config(4, 2));
+    auto h = Harness::create(make_config({.dim = 4, .seal_threshold = 2}));
     h.executor->fail_next_submit();
     ASSERT_TRUE(h.index->insert(make_vec(4, 1), 1).ok());
     ASSERT_TRUE(h.index->insert(make_vec(4, 2), 2).ok());
@@ -431,8 +448,12 @@ TEST(LsmIndexMergeFailureTest, InlineExecutionSubmitFailureAndPreVsPostCommit) {
 
 TEST(LsmIndexBackpressureTest, RejectPolicyAndBlockingWaiterWithShutdown) {
     // Reject policy.
-    auto h_reject = Harness::create(
-        make_config(4, 1, Durability::sync_on_write, Backpressure::reject_inserts, 2, 1));
+    auto h_reject = Harness::create(make_config({.dim = 4,
+                                                 .seal_threshold = 1,
+                                                 .durability = Durability::sync_on_write,
+                                                 .backpressure = Backpressure::reject_inserts,
+                                                 .merge_factor = 2,
+                                                 .max_pending_merges = 1}));
     ASSERT_TRUE(h_reject.index->insert(make_vec(4, 1), 1).ok());
     ASSERT_TRUE(h_reject.index->insert(make_vec(4, 2), 2).ok()); // Queues merge, hits limit=1.
     EXPECT_EQ(h_reject.index->pending_merge_count(), 1U);
@@ -441,8 +462,12 @@ TEST(LsmIndexBackpressureTest, RejectPolicyAndBlockingWaiterWithShutdown) {
     ASSERT_TRUE(h_reject.index->insert(make_vec(4, 3), 3).ok());
 
     // Block policy unblocks on merge completion.
-    auto h_block = Harness::create(
-        make_config(4, 1, Durability::sync_on_write, Backpressure::block_inserts, 2, 1));
+    auto h_block = Harness::create(make_config({.dim = 4,
+                                                .seal_threshold = 1,
+                                                .durability = Durability::sync_on_write,
+                                                .backpressure = Backpressure::block_inserts,
+                                                .merge_factor = 2,
+                                                .max_pending_merges = 1}));
     ASSERT_TRUE(h_block.index->insert(make_vec(4, 1), 1).ok());
     ASSERT_TRUE(h_block.index->insert(make_vec(4, 2), 2).ok());
 
@@ -476,8 +501,12 @@ TEST(LsmIndexBackpressureTest, RejectPolicyAndBlockingWaiterWithShutdown) {
 }
 
 TEST(LsmIndexBackpressureTest, ShutdownDrainsAcceptedAsyncTaskWithoutUaf) {
-    auto h = Harness::create(
-        make_config(4, 1, Durability::sync_on_write, Backpressure::reject_inserts, 2, 1));
+    auto h = Harness::create(make_config({.dim = 4,
+                                          .seal_threshold = 1,
+                                          .durability = Durability::sync_on_write,
+                                          .backpressure = Backpressure::reject_inserts,
+                                          .merge_factor = 2,
+                                          .max_pending_merges = 1}));
     ASSERT_TRUE(h.index->insert(make_vec(4, 1), 1).ok());
     ASSERT_TRUE(h.index->insert(make_vec(4, 2), 2).ok()); // Queues merge.
 
@@ -546,7 +575,12 @@ TEST(LsmIndexRegressionTest, InlineExecutorCarriesIterativelyWithoutRecursion) {
     auto backend = std::make_shared<DepthTrackingMergeBackend>(4);
 
     CoreLsmDependencies deps;
-    deps.config = make_config(4, 1, Durability::sync_on_write, Backpressure::reject_inserts, 2, 1);
+    deps.config = make_config({.dim = 4,
+                               .seal_threshold = 1,
+                               .durability = Durability::sync_on_write,
+                               .backpressure = Backpressure::reject_inserts,
+                               .merge_factor = 2,
+                               .max_pending_merges = 1});
     deps.active_factory = [](SegmentId id) -> StatusOr<std::shared_ptr<MutableSegment>> {
         return std::shared_ptr<MutableSegment>(std::make_shared<FakeMutableSegment>(id, 4));
     };
@@ -572,7 +606,12 @@ TEST(LsmIndexRegressionTest, InlineExecutorCarriesIterativelyWithoutRecursion) {
     ManualExecutor exec2(/*inline_mode=*/true);
     auto backend2 = std::make_shared<DepthTrackingMergeBackend>(4);
     CoreLsmDependencies deps2;
-    deps2.config = make_config(4, 1, Durability::sync_on_write, Backpressure::reject_inserts, 2, 1);
+    deps2.config = make_config({.dim = 4,
+                                .seal_threshold = 1,
+                                .durability = Durability::sync_on_write,
+                                .backpressure = Backpressure::reject_inserts,
+                                .merge_factor = 2,
+                                .max_pending_merges = 1});
     deps2.active_factory = [](SegmentId id) -> StatusOr<std::shared_ptr<MutableSegment>> {
         return std::shared_ptr<MutableSegment>(std::make_shared<FakeMutableSegment>(id, 4));
     };
@@ -647,7 +686,7 @@ TEST(LsmIndexRegressionTest, ApplyMergeResultErrorPropagatesAndPoisons) {
         ManualExecutor exec_async(/*inline_mode=*/false);
         auto backend_async = std::make_shared<CorruptResultMergeBackend>(mode);
         CoreLsmDependencies deps_async;
-        deps_async.config = make_config(4, 1);
+        deps_async.config = make_config({.dim = 4, .seal_threshold = 1});
         deps_async.active_factory = [](SegmentId id) -> StatusOr<std::shared_ptr<MutableSegment>> {
             return std::shared_ptr<MutableSegment>(std::make_shared<FakeMutableSegment>(id, 4));
         };
@@ -671,7 +710,7 @@ TEST(LsmIndexRegressionTest, ApplyMergeResultErrorPropagatesAndPoisons) {
         ManualExecutor exec_inline(/*inline_mode=*/true);
         auto backend_inline = std::make_shared<CorruptResultMergeBackend>(mode);
         CoreLsmDependencies deps_inline;
-        deps_inline.config = make_config(4, 1);
+        deps_inline.config = make_config({.dim = 4, .seal_threshold = 1});
         deps_inline.active_factory = [](SegmentId id) -> StatusOr<std::shared_ptr<MutableSegment>> {
             return std::shared_ptr<MutableSegment>(std::make_shared<FakeMutableSegment>(id, 4));
         };
@@ -693,8 +732,12 @@ TEST(LsmIndexRegressionTest, ApplyMergeResultErrorPropagatesAndPoisons) {
 // Regression test for Issue 4: shutdown(true) must wait across the window between
 // submit() enqueueing a task and CoreLsmIndex registering its future.
 TEST(LsmIndexRegressionTest, ShutdownWaitsAcrossSubmitAndFutureRegistrationWindow) {
-    auto h = Harness::create(
-        make_config(4, 1, Durability::sync_on_write, Backpressure::reject_inserts, 2, 1));
+    auto h = Harness::create(make_config({.dim = 4,
+                                          .seal_threshold = 1,
+                                          .durability = Durability::sync_on_write,
+                                          .backpressure = Backpressure::reject_inserts,
+                                          .merge_factor = 2,
+                                          .max_pending_merges = 1}));
     ASSERT_TRUE(h.index->insert(make_vec(4, 1), 1).ok());
     h.executor->fail_next_submit();
     ASSERT_TRUE(h.index->insert(make_vec(4, 2), 2).ok()); // Two L0 segments waiting.
@@ -756,7 +799,7 @@ TEST(LsmIndexRegressionTest, ShutdownWaitsAcrossSubmitAndFutureRegistrationWindo
 TEST(LsmIndexRegressionTest, SealFailuresPoisonAndBlockSubsequentWrites) {
     // 5a: finalize() error poisons index and prevents subsequent writes to old_active.
     {
-        auto h = Harness::create(make_config(4, 2));
+        auto h = Harness::create(make_config({.dim = 4, .seal_threshold = 2}));
         ASSERT_TRUE(h.index->insert(make_vec(4, 1), 1).ok());
         h.created_mutables[0]->set_fail_finalize(true);
         EXPECT_EQ(h.index->insert(make_vec(4, 2), 2).code(), StatusCode::io_error);
@@ -774,10 +817,11 @@ TEST(LsmIndexRegressionTest, SealFailuresPoisonAndBlockSubsequentWrites) {
     // 5b: WAL truncation failure after seal_persistence poisons without creating new active.
     {
         bool persisted = false;
-        auto h = Harness::create(make_config(4, 2), false, [&](const SealCommit&) -> Status {
-            persisted = true;
-            return {};
-        });
+        auto h = Harness::create(make_config({.dim = 4, .seal_threshold = 2}), false,
+                                 [&](const SealCommit&) -> Status {
+                                     persisted = true;
+                                     return {};
+                                 });
         ASSERT_TRUE(h.index->insert(make_vec(4, 1), 1).ok());
         h.wal->fail_next_truncate();
         EXPECT_EQ(h.index->insert(make_vec(4, 2), 2).code(), StatusCode::io_error);
@@ -800,7 +844,7 @@ TEST(LsmIndexRegressionTest, SealFailuresPoisonAndBlockSubsequentWrites) {
         std::shared_ptr<FakeMutableSegment> first_active;
 
         CoreLsmDependencies deps;
-        deps.config = make_config(4, 2);
+        deps.config = make_config({.dim = 4, .seal_threshold = 2});
         deps.active_factory = [&](SegmentId id) -> StatusOr<std::shared_ptr<MutableSegment>> {
             ++factory_calls;
             if (factory_calls == 1) {
@@ -835,7 +879,7 @@ TEST(LsmIndexRegressionTest, SealFailuresPoisonAndBlockSubsequentWrites) {
 
     // 5d: insert_batch crossing a failing finalize() commits the valid prefix and poisons.
     {
-        auto h = Harness::create(make_config(4, 2));
+        auto h = Harness::create(make_config({.dim = 4, .seal_threshold = 2}));
         h.created_mutables[0]->set_fail_finalize(true);
         std::vector<std::uint8_t> vecs(16, 5);
         std::vector<VecId> ids{1, 2, 3, 4};
