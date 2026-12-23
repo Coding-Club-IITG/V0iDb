@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <future>
@@ -157,7 +158,9 @@ TEST(LsmIndexValidationTest, RejectsInvalidInsertAndBatchInputsWithoutMutation) 
     EXPECT_EQ(h.index->insert_batch(two_vecs, dup_ids).code(), StatusCode::invalid_argument);
     EXPECT_EQ(h.index->insert_batch(make_vec(4, 1), dup_ids).code(), StatusCode::invalid_argument);
     const std::vector<VecId> ok_ids{10, 11};
-    const std::vector<Blob> bad_metas{make_meta("ok"), make_meta("toolong")};
+    const auto meta_ok = make_meta("ok");
+    const auto meta_long = make_meta("toolong");
+    const std::vector<Blob> bad_metas{meta_ok, meta_long};
     EXPECT_EQ(h.index->insert_batch(two_vecs, ok_ids, bad_metas).code(),
               StatusCode::invalid_argument);
 
@@ -501,6 +504,347 @@ TEST(LsmIndexBackpressureTest, ShutdownDrainsAcceptedAsyncTaskWithoutUaf) {
     EXPECT_EQ(h.index->remove(1).code(), StatusCode::unavailable);
     EXPECT_EQ(h.index->flush().code(), StatusCode::unavailable);
     EXPECT_EQ(h.index->pending_merge_count(), 0U);
+}
+
+// Regression test for Issue 2: inline executors must iterate carries without recursing
+// and must stop immediately when a follow-up carry fails pre-commit.
+class DepthTrackingMergeBackend final : public MergeBackend {
+  public:
+    explicit DepthTrackingMergeBackend(std::uint32_t dim) : inner_(dim) {}
+
+    MergeTaskResult execute(const MergeTaskSpec& spec) override {
+        thread_local int current_depth = 0;
+        ++current_depth;
+        max_depth_.store(std::max(max_depth_.load(), current_depth));
+        const std::size_t call_num = ++calls_;
+
+        MergeTaskResult res;
+        if (fail_on_call_.load() == call_num) {
+            res.state = MergeOutcomeState::failed_before_commit;
+            res.status = {StatusCode::io_error, "injected follow-up carry failure"};
+        } else {
+            res = inner_.execute(spec);
+        }
+        --current_depth;
+        return res;
+    }
+
+    int max_depth() const { return max_depth_.load(); }
+    std::size_t calls() const { return calls_.load(); }
+    void fail_on_call(std::size_t n) { fail_on_call_.store(n); }
+
+  private:
+    FakeMergeBackend inner_;
+    std::atomic<int> max_depth_{0};
+    std::atomic<std::size_t> calls_{0};
+    std::atomic<std::size_t> fail_on_call_{0};
+};
+
+TEST(LsmIndexRegressionTest, InlineExecutorCarriesIterativelyWithoutRecursion) {
+    auto wal = std::make_shared<FakeWal>();
+    ManualExecutor exec(/*inline_mode=*/true);
+    auto backend = std::make_shared<DepthTrackingMergeBackend>(4);
+
+    CoreLsmDependencies deps;
+    deps.config = make_config(4, 1, Durability::sync_on_write, Backpressure::reject_inserts, 2, 1);
+    deps.active_factory = [](SegmentId id) -> StatusOr<std::shared_ptr<MutableSegment>> {
+        return std::shared_ptr<MutableSegment>(std::make_shared<FakeMutableSegment>(id, 4));
+    };
+    deps.wal = wal;
+    deps.background_pool = &exec;
+    deps.merge_backend = backend;
+
+    auto idx_or = CoreLsmIndex::create(std::move(deps));
+    ASSERT_TRUE(idx_or.ok()) << idx_or.status().message();
+    auto index = std::move(idx_or).value();
+
+    // 32 seals at T=2 triggers carry chains up to L5 (depth 5 if recursive).
+    for (VecId id = 1; id <= 32; ++id) {
+        ASSERT_TRUE(index->insert(make_vec(4, static_cast<std::uint8_t>(id)), id).ok());
+    }
+    EXPECT_EQ(backend->max_depth(), 1);
+    EXPECT_EQ(backend->calls(), 31U);
+    ASSERT_EQ(index->cascade_entries().size(), 1U);
+    EXPECT_EQ(index->cascade_entries()[0].level, 5U);
+
+    // Verify a fresh L0->L1->L2 chain where L1->L2 fails pre-commit stops without retrying.
+    auto wal2 = std::make_shared<FakeWal>();
+    ManualExecutor exec2(/*inline_mode=*/true);
+    auto backend2 = std::make_shared<DepthTrackingMergeBackend>(4);
+    CoreLsmDependencies deps2;
+    deps2.config = make_config(4, 1, Durability::sync_on_write, Backpressure::reject_inserts, 2, 1);
+    deps2.active_factory = [](SegmentId id) -> StatusOr<std::shared_ptr<MutableSegment>> {
+        return std::shared_ptr<MutableSegment>(std::make_shared<FakeMutableSegment>(id, 4));
+    };
+    deps2.wal = wal2;
+    deps2.background_pool = &exec2;
+    deps2.merge_backend = backend2;
+    auto idx2_or = CoreLsmIndex::create(std::move(deps2));
+    ASSERT_TRUE(idx2_or.ok());
+    auto index2 = std::move(idx2_or).value();
+
+    // Insert 4 vectors with deferred submits so L0 holds {1,2,3,4}.
+    ASSERT_TRUE(index2->insert(make_vec(4, 1), 1).ok());
+    exec2.fail_next_submit();
+    ASSERT_TRUE(index2->insert(make_vec(4, 2), 2).ok());
+    exec2.fail_next_submit();
+    ASSERT_TRUE(index2->insert(make_vec(4, 3), 3).ok());
+    exec2.fail_next_submit();
+    ASSERT_TRUE(index2->insert(make_vec(4, 4), 4).ok());
+    ASSERT_EQ(backend2->calls(), 0U);
+
+    // Call 1 merges {1,2}->L1, call 2 merges {3,4}->L1, call 3 (L1->L2) fails pre-commit.
+    // Iterative loop must stop immediately after call 3 instead of retrying call 3.
+    backend2->fail_on_call(3);
+    const Status st = index2->schedule_merges();
+    EXPECT_EQ(st.code(), StatusCode::io_error);
+    EXPECT_EQ(backend2->max_depth(), 1);
+    EXPECT_EQ(backend2->calls(), 3U);
+    EXPECT_FALSE(index2->is_poisoned());
+    EXPECT_EQ(index2->pending_merge_count(), 0U);
+    EXPECT_EQ(index2->cascade_entries().size(), 2U); // Two unmerged L1 segments remain.
+}
+
+// Regression test for Issue 3: apply_merge_result() failures on supposedly committed results
+// must propagate out of the task future (and shutdown(true) / schedule_merges()).
+class CorruptResultMergeBackend final : public MergeBackend {
+  public:
+    enum class Mode { null_replacement, wrong_id, reclaim_live_id };
+
+    explicit CorruptResultMergeBackend(Mode mode) : mode_(mode) {}
+
+    MergeTaskResult execute(const MergeTaskSpec& spec) override {
+        MergeTaskResult res;
+        res.state = MergeOutcomeState::succeeded_committed;
+        if (mode_ == Mode::null_replacement) {
+            res.replacement = nullptr;
+            res.empty_replacement = false;
+            return res;
+        }
+        if (mode_ == Mode::wrong_id) {
+            res.replacement = std::make_shared<test::FakeImmutableSegment>(
+                spec.output_id + 100, 4, 32, std::vector<test::StoredRow>{});
+            return res;
+        }
+        res.replacement = std::make_shared<test::FakeImmutableSegment>(
+            spec.output_id, 4, 32, std::vector<test::StoredRow>{});
+        res.reclaimed_ids.push_back(1); // ID 1 is still live (not tombstoned).
+        return res;
+    }
+
+  private:
+    Mode mode_;
+};
+
+TEST(LsmIndexRegressionTest, ApplyMergeResultErrorPropagatesAndPoisons) {
+    for (const auto mode : {CorruptResultMergeBackend::Mode::null_replacement,
+                            CorruptResultMergeBackend::Mode::wrong_id,
+                            CorruptResultMergeBackend::Mode::reclaim_live_id}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+
+        // Async path: future / shutdown(true) must report the apply error.
+        auto wal_async = std::make_shared<FakeWal>();
+        ManualExecutor exec_async(/*inline_mode=*/false);
+        auto backend_async = std::make_shared<CorruptResultMergeBackend>(mode);
+        CoreLsmDependencies deps_async;
+        deps_async.config = make_config(4, 1);
+        deps_async.active_factory = [](SegmentId id) -> StatusOr<std::shared_ptr<MutableSegment>> {
+            return std::shared_ptr<MutableSegment>(std::make_shared<FakeMutableSegment>(id, 4));
+        };
+        deps_async.wal = wal_async;
+        deps_async.background_pool = &exec_async;
+        deps_async.merge_backend = backend_async;
+        auto idx_async_or = CoreLsmIndex::create(std::move(deps_async));
+        ASSERT_TRUE(idx_async_or.ok());
+        auto idx_async = std::move(idx_async_or).value();
+
+        ASSERT_TRUE(idx_async->insert(make_vec(4, 1), 1).ok());
+        ASSERT_TRUE(idx_async->insert(make_vec(4, 2), 2).ok()); // Queues merge.
+        EXPECT_EQ(exec_async.run_all(), 1U);
+        const Status shutdown_status = idx_async->shutdown(true);
+        EXPECT_EQ(shutdown_status.code(), StatusCode::internal);
+        EXPECT_TRUE(idx_async->is_poisoned());
+        EXPECT_EQ(idx_async->last_merge_status().code(), StatusCode::internal);
+
+        // Inline path: schedule_merges() must return the apply error directly.
+        auto wal_inline = std::make_shared<FakeWal>();
+        ManualExecutor exec_inline(/*inline_mode=*/true);
+        auto backend_inline = std::make_shared<CorruptResultMergeBackend>(mode);
+        CoreLsmDependencies deps_inline;
+        deps_inline.config = make_config(4, 1);
+        deps_inline.active_factory = [](SegmentId id) -> StatusOr<std::shared_ptr<MutableSegment>> {
+            return std::shared_ptr<MutableSegment>(std::make_shared<FakeMutableSegment>(id, 4));
+        };
+        deps_inline.wal = wal_inline;
+        deps_inline.background_pool = &exec_inline;
+        deps_inline.merge_backend = backend_inline;
+        auto idx_inline_or = CoreLsmIndex::create(std::move(deps_inline));
+        ASSERT_TRUE(idx_inline_or.ok());
+        auto idx_inline = std::move(idx_inline_or).value();
+
+        ASSERT_TRUE(idx_inline->insert(make_vec(4, 1), 1).ok());
+        exec_inline.fail_next_submit();
+        ASSERT_TRUE(idx_inline->insert(make_vec(4, 2), 2).ok());
+        EXPECT_EQ(idx_inline->schedule_merges().code(), StatusCode::internal);
+        EXPECT_TRUE(idx_inline->is_poisoned());
+    }
+}
+
+// Regression test for Issue 4: shutdown(true) must wait across the window between
+// submit() enqueueing a task and CoreLsmIndex registering its future.
+TEST(LsmIndexRegressionTest, ShutdownWaitsAcrossSubmitAndFutureRegistrationWindow) {
+    auto h = Harness::create(
+        make_config(4, 1, Durability::sync_on_write, Backpressure::reject_inserts, 2, 1));
+    ASSERT_TRUE(h.index->insert(make_vec(4, 1), 1).ok());
+    h.executor->fail_next_submit();
+    ASSERT_TRUE(h.index->insert(make_vec(4, 2), 2).ok()); // Two L0 segments waiting.
+
+    std::promise<void> submit_entered;
+    std::promise<void> allow_submit_return;
+    std::future<void> submit_entered_fut = submit_entered.get_future();
+    std::shared_future<void> allow_submit_return_fut = allow_submit_return.get_future().share();
+
+    std::promise<void> worker_entered;
+    std::promise<void> allow_worker_finish;
+    std::future<void> worker_entered_fut = worker_entered.get_future();
+    std::shared_future<void> allow_worker_finish_fut = allow_worker_finish.get_future().share();
+
+    std::thread worker;
+    h.backend->set_before_return_hook([&]() {
+        worker_entered.set_value();
+        allow_worker_finish_fut.wait();
+    });
+    h.executor->set_after_enqueue_hook([&]() {
+        // Start running the queued task before submit() returns to CoreLsmIndex.
+        worker = std::thread([&]() { EXPECT_TRUE(h.executor->run_next()); });
+        worker_entered_fut.wait();
+        submit_entered.set_value();
+        allow_submit_return_fut.wait();
+    });
+
+    std::thread scheduler([&]() { (void)h.index->schedule_merges(); });
+    submit_entered_fut.wait();
+
+    std::promise<Status> shutdown_done;
+    auto shutdown_done_fut = shutdown_done.get_future();
+    std::thread shutdown_thread([&]() { shutdown_done.set_value(h.index->shutdown(true)); });
+
+    // shutdown(true) must NOT return before submit() registers its future.
+    EXPECT_EQ(shutdown_done_fut.wait_for(std::chrono::milliseconds(50)),
+              std::future_status::timeout);
+
+    allow_submit_return.set_value();
+    scheduler.join();
+
+    // shutdown(true) must STILL wait until the running merge task completes.
+    EXPECT_EQ(shutdown_done_fut.wait_for(std::chrono::milliseconds(50)),
+              std::future_status::timeout);
+
+    allow_worker_finish.set_value();
+    const Status shutdown_status = shutdown_done_fut.get();
+    shutdown_thread.join();
+    worker.join();
+
+    EXPECT_TRUE(shutdown_status.ok()) << shutdown_status.message();
+    EXPECT_EQ(h.index->pending_merge_count(), 0U);
+    ASSERT_EQ(h.index->cascade_entries().size(), 1U);
+    EXPECT_EQ(h.index->cascade_entries()[0].level, 1U);
+}
+
+// Regression test for Issue 5: failures in finalize(), WAL truncation, and fresh active
+// segment creation must poison writes so nothing writes to an invalid/finalized segment.
+TEST(LsmIndexRegressionTest, SealFailuresPoisonAndBlockSubsequentWrites) {
+    // 5a: finalize() error poisons index and prevents subsequent writes to old_active.
+    {
+        auto h = Harness::create(make_config(4, 2));
+        ASSERT_TRUE(h.index->insert(make_vec(4, 1), 1).ok());
+        h.created_mutables[0]->set_fail_finalize(true);
+        EXPECT_EQ(h.index->insert(make_vec(4, 2), 2).code(), StatusCode::io_error);
+        EXPECT_TRUE(h.index->is_poisoned());
+        const std::size_t calls_at_fail = h.created_mutables[0]->insert_calls();
+        EXPECT_EQ(h.index->insert(make_vec(4, 3), 3).code(), StatusCode::io_error);
+        EXPECT_EQ(h.index->remove(1).code(), StatusCode::io_error);
+        EXPECT_EQ(h.index->flush().code(), StatusCode::io_error);
+        EXPECT_EQ(h.created_mutables[0]->insert_calls(), calls_at_fail);
+        auto snap_or = h.index->snapshot();
+        ASSERT_TRUE(snap_or.ok());
+        EXPECT_EQ(collect_live_ids(snap_or.value()), (std::vector<VecId>{1, 2}));
+    }
+
+    // 5b: WAL truncation failure after seal_persistence poisons without creating new active.
+    {
+        bool persisted = false;
+        auto h = Harness::create(make_config(4, 2), false, [&](const SealCommit&) -> Status {
+            persisted = true;
+            return {};
+        });
+        ASSERT_TRUE(h.index->insert(make_vec(4, 1), 1).ok());
+        h.wal->fail_next_truncate();
+        EXPECT_EQ(h.index->insert(make_vec(4, 2), 2).code(), StatusCode::io_error);
+        EXPECT_TRUE(persisted);
+        EXPECT_TRUE(h.index->is_poisoned());
+        EXPECT_EQ(h.created_mutables.size(), 1U);
+        EXPECT_EQ(h.index->insert(make_vec(4, 3), 3).code(), StatusCode::io_error);
+        auto snap_or = h.index->snapshot();
+        ASSERT_TRUE(snap_or.ok());
+        EXPECT_EQ(collect_live_ids(snap_or.value()), (std::vector<VecId>{1, 2}));
+    }
+
+    // 5c: Fresh active-segment factory failure (error and wrong ID) poisons cleanly.
+    for (const bool wrong_id : {false, true}) {
+        SCOPED_TRACE(wrong_id);
+        auto wal = std::make_shared<FakeWal>();
+        ManualExecutor exec;
+        auto backend = std::make_shared<FakeMergeBackend>(4);
+        int factory_calls = 0;
+        std::shared_ptr<FakeMutableSegment> first_active;
+
+        CoreLsmDependencies deps;
+        deps.config = make_config(4, 2);
+        deps.active_factory = [&](SegmentId id) -> StatusOr<std::shared_ptr<MutableSegment>> {
+            ++factory_calls;
+            if (factory_calls == 1) {
+                first_active = std::make_shared<FakeMutableSegment>(id, 4);
+                return std::shared_ptr<MutableSegment>(first_active);
+            }
+            if (wrong_id) {
+                return std::shared_ptr<MutableSegment>(
+                    std::make_shared<FakeMutableSegment>(id + 50, 4));
+            }
+            return Status{StatusCode::io_error, "cannot allocate active segment"};
+        };
+        deps.wal = wal;
+        deps.background_pool = &exec;
+        deps.merge_backend = backend;
+
+        auto idx_or = CoreLsmIndex::create(std::move(deps));
+        ASSERT_TRUE(idx_or.ok());
+        auto index = std::move(idx_or).value();
+
+        ASSERT_TRUE(index->insert(make_vec(4, 1), 1).ok());
+        const Status seal_status = index->insert(make_vec(4, 2), 2);
+        EXPECT_EQ(seal_status.code(), wrong_id ? StatusCode::internal : StatusCode::io_error);
+        EXPECT_TRUE(index->is_poisoned());
+        const std::size_t calls_at_fail = first_active->insert_calls();
+        EXPECT_EQ(index->insert(make_vec(4, 3), 3).code(), seal_status.code());
+        EXPECT_EQ(first_active->insert_calls(), calls_at_fail);
+        auto snap_or = index->snapshot();
+        ASSERT_TRUE(snap_or.ok());
+        EXPECT_EQ(collect_live_ids(snap_or.value()), (std::vector<VecId>{1, 2}));
+    }
+
+    // 5d: insert_batch crossing a failing finalize() commits the valid prefix and poisons.
+    {
+        auto h = Harness::create(make_config(4, 2));
+        h.created_mutables[0]->set_fail_finalize(true);
+        std::vector<std::uint8_t> vecs(16, 5);
+        std::vector<VecId> ids{1, 2, 3, 4};
+        EXPECT_EQ(h.index->insert_batch(vecs, ids).code(), StatusCode::io_error);
+        EXPECT_TRUE(h.index->is_poisoned());
+        auto snap_or = h.index->snapshot();
+        ASSERT_TRUE(snap_or.ok());
+        EXPECT_EQ(collect_live_ids(snap_or.value()), (std::vector<VecId>{1, 2}));
+    }
 }
 
 } // namespace

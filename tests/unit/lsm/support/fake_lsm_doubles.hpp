@@ -162,6 +162,7 @@ class FakeMutableSegment final : public MutableSegment {
 
     Status insert(VectorView vector, VecId id, Blob metadata, Counters& counters) override {
         std::unique_lock<std::shared_mutex> lock(rw_mu_);
+        ++insert_calls_;
         if (fail_insert_) {
             return {StatusCode::io_error, "injected mutable insert failure"};
         }
@@ -220,6 +221,10 @@ class FakeMutableSegment final : public MutableSegment {
         std::shared_lock<std::shared_mutex> lock(rw_mu_);
         return finalize_count_;
     }
+    std::size_t insert_calls() const {
+        std::shared_lock<std::shared_mutex> lock(rw_mu_);
+        return insert_calls_;
+    }
 
   private:
     SegmentId id_;
@@ -231,6 +236,7 @@ class FakeMutableSegment final : public MutableSegment {
     bool fail_insert_ = false;
     bool fail_finalize_ = false;
     std::size_t finalize_count_ = 0;
+    std::size_t insert_calls_ = 0;
 };
 
 struct OwnedWalRecord {
@@ -399,8 +405,15 @@ class ManualExecutor final : public ThreadPool {
             packaged();
             return future;
         }
-        std::lock_guard<std::mutex> lock(mu_);
-        queue_.push_back(std::move(packaged));
+        std::function<void()> after_enqueue;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            queue_.push_back(std::move(packaged));
+            after_enqueue = std::move(after_enqueue_hook_);
+        }
+        if (after_enqueue) {
+            after_enqueue();
+        }
         return future;
     }
 
@@ -451,12 +464,17 @@ class ManualExecutor final : public ThreadPool {
         std::lock_guard<std::mutex> lock(mu_);
         fail_next_submit_ = true;
     }
+    void set_after_enqueue_hook(std::function<void()> hook) {
+        std::lock_guard<std::mutex> lock(mu_);
+        after_enqueue_hook_ = std::move(hook);
+    }
 
   private:
     bool inline_mode_ = false;
     mutable std::mutex mu_;
     std::deque<std::packaged_task<Status()>> queue_;
     bool fail_next_submit_ = false;
+    std::function<void()> after_enqueue_hook_;
 };
 
 class FakeMergeBackend final : public MergeBackend {
