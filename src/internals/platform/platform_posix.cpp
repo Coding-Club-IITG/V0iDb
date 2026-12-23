@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <system_error>
@@ -151,10 +152,36 @@ Status WritableFile::append(std::span<const uint8_t> data) {
 Status WritableFile::preallocate(uint64_t total_bytes) {
     if (!is_open())
         return {StatusCode::failed_precondition, "File is not open"};
+#if defined(__APPLE__)
+    if (total_bytes > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+        return {StatusCode::invalid_argument, "Preallocation size exceeds the platform file limit"};
+    }
+    if (total_bytes == 0) {
+        return {};
+    }
+
+    fstore_t store{};
+    store.fst_flags = F_ALLOCATECONTIG;
+    store.fst_posmode = F_PEOFPOSMODE;
+    store.fst_offset = 0;
+    store.fst_length = static_cast<off_t>(total_bytes);
+    store.fst_bytesalloc = 0;
+    if (::fcntl(static_cast<int>(handle_), F_PREALLOCATE, &store) < 0) {
+        store.fst_flags = F_ALLOCATEALL;
+        if (::fcntl(static_cast<int>(handle_), F_PREALLOCATE, &store) < 0) {
+            return make_io_error("F_PREALLOCATE failed");
+        }
+    }
+    if (::ftruncate(static_cast<int>(handle_), static_cast<off_t>(total_bytes)) < 0) {
+        return make_io_error("ftruncate after F_PREALLOCATE failed");
+    }
+    return {};
+#else
     if (::posix_fallocate(static_cast<int>(handle_), 0, static_cast<off_t>(total_bytes)) != 0) {
         return make_io_error("posix_fallocate failed");
     }
     return {};
+#endif
 }
 
 Status WritableFile::flush() {

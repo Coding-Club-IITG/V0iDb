@@ -24,6 +24,7 @@ Available presets:
 | ----------------- | -------------------------------------- |
 | `linux-gcc`       | GCC on Linux                           |
 | `linux-clang`     | Clang on Linux                         |
+| `macos-clang`     | Xcode Clang on macOS                   |
 | `windows-msvc`    | Visual Studio 2022 or newer            |
 | `windows-gcc`     | GCC/MinGW on Windows                   |
 | `debug`           | Linux GCC with ASan and UBSan          |
