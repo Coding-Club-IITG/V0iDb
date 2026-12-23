@@ -219,3 +219,36 @@ target_link_libraries(vdb_kernels_tests
         GTest::gtest_main
 )
 gtest_discover_tests(vdb_kernels_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
+add_executable(vdb_cascade_tests unit/lsm/cascade_test.cpp)
+target_link_libraries(vdb_cascade_tests
+    PRIVATE
+        vdb::lsm
+        vdb_build_options
+        vdb_sanitizers
+        GTest::gtest_main
+)
+gtest_discover_tests(vdb_cascade_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS "unit;differential")
+
+add_executable(vdb_lsm_index_tests unit/lsm/lsm_index_test.cpp)
+target_link_libraries(vdb_lsm_index_tests
+    PRIVATE
+        vdb::lsm
+        vdb_build_options
+        vdb_sanitizers
+        Threads::Threads
+        GTest::gtest_main
+)
+gtest_discover_tests(vdb_lsm_index_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
+add_executable(vdb_lsm_segment_read_test unit/lsm/lsm_segment_read_test.cpp)
+target_link_libraries(vdb_lsm_segment_read_test
+    PRIVATE
+        vdb::formats
+        vdb_build_options
+        vdb_sanitizers
+        GTest::gtest_main
+)
+target_compile_definitions(vdb_lsm_segment_read_test PRIVATE
+    VDB_VECTOR_STORE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/vector_store")
+gtest_discover_tests(vdb_lsm_segment_read_test DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
