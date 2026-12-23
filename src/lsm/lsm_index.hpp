@@ -137,8 +137,9 @@ class CoreLsmIndex final : public LsmIndex {
     Status wait_or_reject_backpressure();
 
     static Status schedule_ready_merges(const std::shared_ptr<CoreState>& state);
-    static void apply_merge_result(const std::shared_ptr<CoreState>& state,
-                                   const MergeTaskSpec& spec, const MergeTaskResult& result);
+    [[nodiscard]] static Status apply_merge_result(const std::shared_ptr<CoreState>& state,
+                                                   const MergeTaskSpec& spec,
+                                                   const MergeTaskResult& result);
 
     std::shared_ptr<CoreState> state_;
 };

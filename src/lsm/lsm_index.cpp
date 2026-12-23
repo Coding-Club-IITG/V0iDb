@@ -72,15 +72,42 @@ void prune_ready_futures(std::vector<std::future<Status>>& futures) {
     });
 }
 
+// Tracks CoreState pointers currently inside schedule_ready_merges() on this thread
+// so inline ThreadPool::submit() implementations never recurse back into scheduling.
+thread_local std::vector<const void*> g_active_schedule_states;
+
+class ScheduleScopeGuard {
+  public:
+    explicit ScheduleScopeGuard(const void* state_ptr) : state_ptr_(state_ptr) {
+        g_active_schedule_states.push_back(state_ptr_);
+    }
+    ScheduleScopeGuard(const ScheduleScopeGuard&) = delete;
+    ScheduleScopeGuard& operator=(const ScheduleScopeGuard&) = delete;
+    ~ScheduleScopeGuard() {
+        if (!g_active_schedule_states.empty() && g_active_schedule_states.back() == state_ptr_) {
+            g_active_schedule_states.pop_back();
+        }
+    }
+
+  private:
+    const void* state_ptr_;
+};
+
+bool is_scheduling_on_this_thread(const void* state_ptr) noexcept {
+    return std::find(g_active_schedule_states.begin(), g_active_schedule_states.end(), state_ptr) !=
+           g_active_schedule_states.end();
+}
+
 } // namespace
 
 struct CoreLsmIndex::CoreState {
     CoreState(Config cfg, Cascade cascade_init, MutableSegmentFactory factory,
               std::shared_ptr<Wal> wal_handle, ThreadPool* pool,
               std::shared_ptr<MergeBackend> backend, SealPersistence on_seal)
-        : config(cfg), cascade(std::move(cascade_init)), active_factory(std::move(factory)),
-          wal(std::move(wal_handle)), background_pool(pool), merge_backend(std::move(backend)),
-          seal_persistence(std::move(on_seal)), current_tombstones(make_tombstone_snapshot({})) {}
+        : config(cfg), active_factory(std::move(factory)), wal(std::move(wal_handle)),
+          background_pool(pool), merge_backend(std::move(backend)),
+          seal_persistence(std::move(on_seal)), cascade(std::move(cascade_init)),
+          current_tombstones(make_tombstone_snapshot({})) {}
 
     const Config config;
     MutableSegmentFactory active_factory;
@@ -114,6 +141,9 @@ struct CoreLsmIndex::CoreState {
     Status poison_status;
     bool shutting_down = false;
     Status last_merge_status;
+    // Counts threads between reserving a job under mu and either aborting a failed submit
+    // or completing future registration/inline execution, preventing premature shutdown().
+    std::size_t active_submissions = 0;
     std::vector<std::future<Status>> in_flight_futures;
 
     void poison_locked(const Status& status) {
@@ -324,6 +354,9 @@ Status CoreLsmIndex::seal_active_segment() {
         if (state_->poisoned) {
             return state_->poison_status;
         }
+        if (!state_->active_segment) {
+            return {StatusCode::failed_precondition, "no active segment available"};
+        }
         old_active = state_->active_segment;
         old_id = state_->active_id;
         sealed_through_lsn = state_->last_wal_lsn;
@@ -333,7 +366,13 @@ Status CoreLsmIndex::seal_active_segment() {
 
     auto sealed_or = old_active->finalize();
     if (!sealed_or.ok()) {
-        return sealed_or.status();
+        // finalize() may have left the active segment partially sealed or immutable;
+        // poison so subsequent writes cannot proceed against it.
+        const Status& err = sealed_or.status();
+        std::lock_guard<std::mutex> lock(state_->mu);
+        state_->poison_locked(err);
+        state_->cv.notify_all();
+        return err;
     }
     auto sealed = std::move(sealed_or).value();
     if (!sealed || sealed->id() != old_id) {
@@ -367,15 +406,18 @@ Status CoreLsmIndex::seal_active_segment() {
         truncate_safe = sealed_through_lsn > 0;
     }
 
-    Status truncate_status;
-    if (truncate_safe) {
-        truncate_status = state_->wal->truncate(sealed_through_lsn);
-    }
-
     SegmentId new_active_id = 0;
-    Status register_status;
     {
         std::lock_guard<std::mutex> lock(state_->mu);
+        const Status register_status =
+            state_->cascade.register_sealed(old_id, state_->active_physical_ids.size());
+        if (!register_status.ok()) {
+            // Keep old_active visible for reads while blocking further writes.
+            state_->poison_locked(register_status);
+            state_->cv.notify_all();
+            return register_status;
+        }
+
         SealedSegmentRecord rec;
         rec.segment = std::move(sealed);
         rec.level = 0;
@@ -385,15 +427,20 @@ Status CoreLsmIndex::seal_active_segment() {
         state_->active_live_vectors = 0;
         state_->active_segment.reset();
         state_->active_id = 0;
-
-        register_status = state_->cascade.register_sealed(old_id, rec.physical_ids.size());
         state_->sealed_segments.emplace(old_id, std::move(rec));
-        if (!register_status.ok()) {
-            state_->poison_locked(register_status);
-            state_->cv.notify_all();
-            return register_status;
-        }
         new_active_id = state_->next_segment_id++;
+    }
+
+    if (truncate_safe) {
+        if (auto truncate_status = state_->wal->truncate(sealed_through_lsn);
+            !truncate_status.ok()) {
+            // old_id is safely recorded in sealed_segments and cascade, and active_segment
+            // is null. Poison rather than continuing writes against a failing WAL.
+            std::lock_guard<std::mutex> lock(state_->mu);
+            state_->poison_locked(truncate_status);
+            state_->cv.notify_all();
+            return truncate_status;
+        }
     }
 
     auto next_active_or = state_->active_factory(new_active_id);
@@ -419,9 +466,6 @@ Status CoreLsmIndex::seal_active_segment() {
     // callers observe merge failures through last_merge_status() and can retry via
     // schedule_merges().
     (void)schedule_ready_merges(state_);
-    if (!truncate_status.ok()) {
-        return truncate_status;
-    }
     return {};
 }
 
@@ -669,32 +713,38 @@ Status CoreLsmIndex::flush() {
 }
 
 Status CoreLsmIndex::shutdown(bool wait_for_pending) {
-    std::vector<std::future<Status>> futures;
-    {
-        std::lock_guard<std::mutex> lock(state_->mu);
-        state_->shutting_down = true;
-        state_->cv.notify_all();
-        if (!wait_for_pending) {
-            return {};
-        }
-        futures = std::move(state_->in_flight_futures);
-        state_->in_flight_futures.clear();
+    Status first_error;
+    std::unique_lock<std::mutex> lock(state_->mu);
+    state_->shutting_down = true;
+    state_->cv.notify_all();
+    if (!wait_for_pending) {
+        return {};
     }
 
-    Status first_error;
-    while (!futures.empty()) {
-        for (auto& fut : futures) {
-            if (!fut.valid()) {
-                continue;
+    while (true) {
+        if (!state_->in_flight_futures.empty()) {
+            std::vector<std::future<Status>> futures = std::move(state_->in_flight_futures);
+            state_->in_flight_futures.clear();
+            lock.unlock();
+            for (auto& fut : futures) {
+                if (!fut.valid()) {
+                    continue;
+                }
+                const Status task_status = fut.get();
+                if (!task_status.ok() && first_error.ok()) {
+                    first_error = task_status;
+                }
             }
-            const Status task_status = fut.get();
-            if (!task_status.ok() && first_error.ok()) {
-                first_error = task_status;
-            }
+            lock.lock();
+            continue;
         }
-        std::lock_guard<std::mutex> lock(state_->mu);
-        futures = std::move(state_->in_flight_futures);
-        state_->in_flight_futures.clear();
+        if (state_->active_submissions > 0) {
+            state_->cv.wait(lock, [this]() {
+                return !state_->in_flight_futures.empty() || state_->active_submissions == 0;
+            });
+            continue;
+        }
+        break;
     }
     return first_error;
 }
@@ -704,6 +754,11 @@ Status CoreLsmIndex::schedule_merges() {
 }
 
 Status CoreLsmIndex::schedule_ready_merges(const std::shared_ptr<CoreState>& state) {
+    if (is_scheduling_on_this_thread(state.get())) {
+        return {};
+    }
+    ScheduleScopeGuard schedule_guard(state.get());
+
     while (true) {
         MergeTaskSpec spec;
         {
@@ -741,38 +796,75 @@ Status CoreLsmIndex::schedule_ready_merges(const std::shared_ptr<CoreState>& sta
                 spec.inputs.push_back(
                     MergeInputSegment{seg_it->second.segment, input_id, job.input_level});
             }
+            ++state->active_submissions;
         }
 
-        // Submit WITHOUT holding state->mu so inline executors cannot deadlock.
-        auto fut_or = state->background_pool->submit([state, spec]() -> Status {
-            {
-                std::lock_guard<std::mutex> lock(state->mu);
-                if (state->shutting_down || state->poisoned) {
-                    (void)state->cascade.abort_job(spec.job_id);
-                    const Status err = state->poisoned
-                                           ? state->poison_status
-                                           : Status{StatusCode::unavailable, "index shutting down"};
-                    state->last_merge_status = err;
+        // Ensures active_submissions and the reservation are cleaned up if submit() throws.
+        struct SubmissionCleanup {
+            const std::shared_ptr<CoreState>& state;
+            MergeJobId job_id;
+            bool committed = false;
+            ~SubmissionCleanup() {
+                if (committed) {
+                    return;
+                }
+                try {
+                    std::lock_guard<std::mutex> lock(state->mu);
+                    (void)state->cascade.abort_job(job_id);
+                    if (state->active_submissions > 0) {
+                        --state->active_submissions;
+                    }
                     state->cv.notify_all();
+                } catch (...) { // NOLINT(bugprone-empty-catch)
+                    // Unwinding cleanup must not terminate.
+                }
+            }
+        } cleanup{state, spec.job_id, false};
+
+        // Capture weak_ptr so in_flight_futures -> packaged_task -> lambda never forms a
+        // reference cycle with CoreState (preventing leaks if shutdown(true) is omitted).
+        const std::weak_ptr<CoreState> weak_state = state;
+        // Submit WITHOUT holding state->mu so inline executors cannot deadlock.
+        auto fut_or = state->background_pool->submit([weak_state, spec]() -> Status {
+            std::shared_ptr<CoreState> task_state = weak_state.lock();
+            if (!task_state) {
+                return {StatusCode::unavailable, "index destroyed"};
+            }
+            {
+                std::lock_guard<std::mutex> lock(task_state->mu);
+                if (task_state->shutting_down || task_state->poisoned) {
+                    (void)task_state->cascade.abort_job(spec.job_id);
+                    const Status err = task_state->poisoned
+                                           ? task_state->poison_status
+                                           : Status{StatusCode::unavailable, "index shutting down"};
+                    task_state->last_merge_status = err;
+                    task_state->cv.notify_all();
                     return err;
                 }
             }
 
-            const MergeTaskResult result = state->merge_backend->execute(spec);
-            apply_merge_result(state, spec, result);
-
-            if (result.state == MergeOutcomeState::succeeded_committed) {
-                (void)schedule_ready_merges(state);
-                return {};
+            const MergeTaskResult result = task_state->merge_backend->execute(spec);
+            Status apply_status = apply_merge_result(task_state, spec, result);
+            if (!apply_status.ok()) {
+                return apply_status;
             }
-            return result.status.ok() ? Status{StatusCode::internal, "merge failed"}
-                                      : result.status;
+
+            // Inline executors return into the caller's iterative loop instead of recursing;
+            // async worker threads drain newly eligible carries here.
+            if (!is_scheduling_on_this_thread(task_state.get())) {
+                // Follow-up scheduling failure is recorded in state->last_merge_status;
+                // this job itself committed cleanly.
+                (void)schedule_ready_merges(task_state);
+            }
+            return {};
         });
 
         if (!fut_or.ok()) {
+            cleanup.committed = true;
             std::lock_guard<std::mutex> lock(state->mu);
             (void)state->cascade.abort_job(spec.job_id);
             state->last_merge_status = fut_or.status();
+            --state->active_submissions;
             state->cv.notify_all();
             // Stop scheduling in this pass to avoid tight infinite retry loops.
             return fut_or.status();
@@ -782,30 +874,41 @@ Status CoreLsmIndex::schedule_ready_merges(const std::shared_ptr<CoreState>& sta
         const bool already_ready =
             fut.valid() && fut.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
         if (already_ready) {
+            // Drain outside state->mu while active_submissions still holds shutdown(true).
             const Status task_status = fut.get();
+            cleanup.committed = true;
+            {
+                std::lock_guard<std::mutex> lock(state->mu);
+                --state->active_submissions;
+                state->cv.notify_all();
+            }
             if (!task_status.ok()) {
-                // Inline task failed and released reservations; avoid tight retry loop.
+                // Inline task failed and released reservations or poisoned; avoid tight retry.
                 return task_status;
             }
             continue;
         }
 
+        cleanup.committed = true;
         std::lock_guard<std::mutex> lock(state->mu);
         state->in_flight_futures.push_back(std::move(fut));
+        --state->active_submissions;
+        state->cv.notify_all();
     }
 }
 
-void CoreLsmIndex::apply_merge_result(const std::shared_ptr<CoreState>& state,
-                                      const MergeTaskSpec& spec, const MergeTaskResult& result) {
+Status CoreLsmIndex::apply_merge_result(const std::shared_ptr<CoreState>& state,
+                                        const MergeTaskSpec& spec, const MergeTaskResult& result) {
     std::lock_guard<std::mutex> lock(state->mu);
 
     if (result.state == MergeOutcomeState::failed_before_commit) {
         (void)state->cascade.abort_job(spec.job_id);
-        state->last_merge_status = result.status.ok()
-                                       ? Status{StatusCode::internal, "merge failed before commit"}
-                                       : result.status;
+        const Status err = result.status.ok()
+                               ? Status{StatusCode::internal, "merge failed before commit"}
+                               : result.status;
+        state->last_merge_status = err;
         state->cv.notify_all();
-        return;
+        return err;
     }
 
     if (result.state == MergeOutcomeState::failed_after_commit) {
@@ -816,7 +919,15 @@ void CoreLsmIndex::apply_merge_result(const std::shared_ptr<CoreState>& state,
         state->last_merge_status = err;
         state->poison_locked(err);
         state->cv.notify_all();
-        return;
+        return err;
+    }
+
+    if (result.state != MergeOutcomeState::succeeded_committed) {
+        const Status err{StatusCode::internal, "unknown merge outcome state"};
+        state->last_merge_status = err;
+        state->poison_locked(err);
+        state->cv.notify_all();
+        return err;
     }
 
     // Validate replacement before mutating cascade or live segment ownership.
@@ -826,14 +937,14 @@ void CoreLsmIndex::apply_merge_result(const std::shared_ptr<CoreState>& state,
             state->last_merge_status = err;
             state->poison_locked(err);
             state->cv.notify_all();
-            return;
+            return err;
         }
     } else if (result.replacement) {
         const Status err{StatusCode::internal, "empty replacement must not carry a segment"};
         state->last_merge_status = err;
         state->poison_locked(err);
         state->cv.notify_all();
-        return;
+        return err;
     }
 
     std::unordered_set<SegmentId> input_id_set;
@@ -853,7 +964,7 @@ void CoreLsmIndex::apply_merge_result(const std::shared_ptr<CoreState>& state,
             state->last_merge_status = err;
             state->poison_locked(err);
             state->cv.notify_all();
-            return;
+            return err;
         }
         reclaimed_set.insert(id);
     }
@@ -867,7 +978,7 @@ void CoreLsmIndex::apply_merge_result(const std::shared_ptr<CoreState>& state,
             state->last_merge_status = err;
             state->poison_locked(err);
             state->cv.notify_all();
-            return;
+            return err;
         }
         for (const VecId id : seg_it->second.physical_ids) {
             if (!reclaimed_set.contains(id)) {
@@ -885,7 +996,7 @@ void CoreLsmIndex::apply_merge_result(const std::shared_ptr<CoreState>& state,
         state->last_merge_status = err;
         state->poison_locked(err);
         state->cv.notify_all();
-        return;
+        return err;
     }
 
     Status commit_status;
@@ -899,7 +1010,7 @@ void CoreLsmIndex::apply_merge_result(const std::shared_ptr<CoreState>& state,
         state->last_merge_status = commit_status;
         state->poison_locked(commit_status);
         state->cv.notify_all();
-        return;
+        return commit_status;
     }
 
     for (const auto& input : spec.inputs) {
@@ -931,6 +1042,7 @@ void CoreLsmIndex::apply_merge_result(const std::shared_ptr<CoreState>& state,
 
     state->last_merge_status = {};
     state->cv.notify_all();
+    return {};
 }
 
 std::size_t CoreLsmIndex::pending_merge_count() const {
