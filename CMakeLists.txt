@@ -104,6 +104,7 @@ if(VDB_VECTORISATION_REPORT)
 endif()
 
 add_subdirectory(src/internals)
+add_subdirectory(src/lsm)
 
 include(CTest)
 if(BUILD_TESTING)
