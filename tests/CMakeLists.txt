@@ -241,6 +241,19 @@ target_link_libraries(vdb_lsm_index_tests
 )
 gtest_discover_tests(vdb_lsm_index_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
 
+add_executable(vdb_tombstone_tests unit/lsm/tombstones_test.cpp)
+target_include_directories(vdb_tombstone_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(vdb_tombstone_tests
+    PRIVATE
+        vdb::lsm
+        vdb_build_options
+        vdb_sanitizers
+        Threads::Threads
+        vdb::internals
+        GTest::gtest_main
+)
+gtest_discover_tests(vdb_tombstone_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
 add_executable(vdb_lsm_segment_read_test unit/lsm/lsm_segment_read_test.cpp)
 target_link_libraries(vdb_lsm_segment_read_test
     PRIVATE

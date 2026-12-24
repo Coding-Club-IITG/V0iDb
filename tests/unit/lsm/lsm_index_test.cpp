@@ -26,6 +26,7 @@ using test::ManualExecutor;
 Config make_config(std::uint32_t dim = 4, std::uint64_t seal_threshold = 3,
                    Durability durability = Durability::sync_on_write,
                    Backpressure backpressure = Backpressure::reject_inserts,
+                   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
                    std::uint32_t merge_factor = 2, std::uint32_t max_pending = 1) {
     Config cfg;
     cfg.dimension = dim;

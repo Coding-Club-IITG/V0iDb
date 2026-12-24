@@ -114,10 +114,11 @@ void drain_all(Cascade& cascade, SegmentId& next_id, std::uint64_t nominal_vecto
     while (true) {
         auto job_or = cascade.reserve_next_merge();
         ASSERT_TRUE(job_or.ok()) << job_or.status().message();
-        if (!job_or.value().has_value()) {
+        const auto& maybe_job = job_or.value();
+        if (!maybe_job) {
             break;
         }
-        const MergeJob job = job_or.value().value();
+        const MergeJob job = maybe_job.value();
         std::uint64_t input_vectors = 0;
         const auto entries = cascade.live_entries();
         for (const auto& entry : entries) {
@@ -158,8 +159,11 @@ TEST(CascadeValidationTest, AllowsSegmentIdZeroAndRejectsDuplicates) {
     auto job_or = cascade.reserve_next_merge();
     ASSERT_TRUE(job_or.ok());
     const auto& maybe_job = job_or.value();
-    ASSERT_TRUE(maybe_job.has_value());
-    const MergeJob& job = *maybe_job;
+    if (!maybe_job) {
+        ADD_FAILURE() << "expected a reserved merge job";
+        return;
+    }
+    const MergeJob& job = maybe_job.value();
     EXPECT_EQ(job.input_ids, (std::vector<SegmentId>{0, 1}));
 
     // Reject reusing an input ID or wrong level without mutating state.
@@ -287,9 +291,7 @@ TEST(CascadeDifferentialTest, IndependentOracleAcrossMergeFactors) {
         // Simple deterministic xorshift64 for varied seal-burst sizes.
         std::uint64_t rng = 0x9E3779B97F4A7C15ULL ^ merge_factor;
         auto next_rand = [&rng]() {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
             return rng;
         };
 
@@ -322,8 +324,11 @@ TEST(CascadeReservationTest, MoreThanTLiveEntriesAndPendingLimit) {
     auto job1_or = cascade.reserve_next_merge();
     ASSERT_TRUE(job1_or.ok());
     const auto& maybe_job1 = job1_or.value();
-    ASSERT_TRUE(maybe_job1.has_value());
-    const MergeJob& job1 = *maybe_job1;
+    if (!maybe_job1) {
+        ADD_FAILURE() << "expected a reserved merge job";
+        return;
+    }
+    const MergeJob& job1 = maybe_job1.value();
     EXPECT_EQ(job1.input_ids, (std::vector<SegmentId>{10, 20}));
     EXPECT_EQ(cascade.pending_count(), 1U);
 
@@ -360,10 +365,12 @@ TEST(CascadeReservationTest, DisjointJobsCompleteOutOfOrderWithoutDuplicateVisib
 
     const auto& maybe_job1 = job1_or.value();
     const auto& maybe_job2 = job2_or.value();
-    ASSERT_TRUE(maybe_job1.has_value());
-    ASSERT_TRUE(maybe_job2.has_value());
-    const MergeJob& job1 = *maybe_job1;
-    const MergeJob& job2 = *maybe_job2;
+    if (!maybe_job1 || !maybe_job2) {
+        ADD_FAILURE() << "expected two disjoint reserved merge jobs";
+        return;
+    }
+    const MergeJob& job1 = maybe_job1.value();
+    const MergeJob& job2 = maybe_job2.value();
     EXPECT_EQ(job1.input_ids, (std::vector<SegmentId>{1, 2}));
     EXPECT_EQ(job2.input_ids, (std::vector<SegmentId>{3, 4}));
 
@@ -391,8 +398,11 @@ TEST(CascadeReservationTest, DisjointJobsCompleteOutOfOrderWithoutDuplicateVisib
     auto carry_or = cascade.reserve_next_merge();
     ASSERT_TRUE(carry_or.ok());
     const auto& maybe_carry = carry_or.value();
-    ASSERT_TRUE(maybe_carry.has_value());
-    const MergeJob& carry = *maybe_carry;
+    if (!maybe_carry) {
+        ADD_FAILURE() << "expected a carry merge job";
+        return;
+    }
+    const MergeJob& carry = maybe_carry.value();
     EXPECT_EQ(carry.input_level, 1U);
     EXPECT_EQ(carry.output_level, 2U);
     EXPECT_EQ(carry.input_ids, (std::vector<SegmentId>{102, 101}));
@@ -409,8 +419,11 @@ TEST(CascadeFailureTest, AbortReleasesReservationsAndRejectsStaleTokens) {
     auto job_or = cascade.reserve_next_merge();
     ASSERT_TRUE(job_or.ok());
     const auto& maybe_job = job_or.value();
-    ASSERT_TRUE(maybe_job.has_value());
-    const MergeJob& job = *maybe_job;
+    if (!maybe_job) {
+        ADD_FAILURE() << "expected a reserved merge job";
+        return;
+    }
+    const MergeJob& job = maybe_job.value();
 
     ASSERT_TRUE(cascade.abort_job(job.job_id).ok());
     EXPECT_EQ(cascade.pending_count(), 0U);
@@ -427,8 +440,11 @@ TEST(CascadeFailureTest, AbortReleasesReservationsAndRejectsStaleTokens) {
     auto retry_or = cascade.reserve_next_merge();
     ASSERT_TRUE(retry_or.ok());
     const auto& maybe_retry = retry_or.value();
-    ASSERT_TRUE(maybe_retry.has_value());
-    EXPECT_NE(maybe_retry->job_id, job.job_id);
+    if (!maybe_retry) {
+        ADD_FAILURE() << "expected a retry merge job";
+        return;
+    }
+    EXPECT_NE(maybe_retry.value().job_id, job.job_id);
 }
 
 TEST(CascadeEdgeCasesTest, DeletionShrunkenInputsRemainEligible) {
@@ -442,8 +458,11 @@ TEST(CascadeEdgeCasesTest, DeletionShrunkenInputsRemainEligible) {
     auto job_or = cascade.reserve_next_merge();
     ASSERT_TRUE(job_or.ok());
     const auto& maybe_job = job_or.value();
-    ASSERT_TRUE(maybe_job.has_value());
-    const MergeJob& job = *maybe_job;
+    if (!maybe_job) {
+        ADD_FAILURE() << "expected a reserved merge job";
+        return;
+    }
+    const MergeJob& job = maybe_job.value();
     ASSERT_TRUE(cascade.commit_job(CommitRequest{job.job_id, 3, 1, 1}).ok());
     EXPECT_EQ(cascade.level_count(1), 1U);
     EXPECT_EQ(cascade.metrics().input_vectors_merged, 1U);
@@ -500,8 +519,11 @@ TEST(CascadeEdgeCasesTest, VacuumSharesReservationExclusionAndEmptyReplacement) 
     auto merge2_or = cascade.reserve_next_merge();
     ASSERT_TRUE(merge2_or.ok());
     const auto& maybe_merge2 = merge2_or.value();
-    ASSERT_TRUE(maybe_merge2.has_value());
-    const MergeJob& merge2 = *maybe_merge2;
+    if (!maybe_merge2) {
+        ADD_FAILURE() << "expected a merge job";
+        return;
+    }
+    const MergeJob& merge2 = maybe_merge2.value();
     ASSERT_TRUE(cascade.commit_empty_replacement(merge2.job_id).ok());
     EXPECT_TRUE(cascade.empty());
     EXPECT_EQ(cascade.metrics().empty_replacements, 1U);
