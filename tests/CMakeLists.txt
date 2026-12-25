@@ -83,6 +83,8 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/python/gen_fixtures.py" --check)
     add_test(NAME vector_store_fixture_reproducibility
         COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/python/gen_vector_store_fixture.py" --check)
+    add_test(NAME lsm_fixture_reproducibility
+        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/python/gen_lsm_fixtures.py" --check)
 endif()
 
 # Unit tests for the FixedArena allocator
@@ -230,6 +232,27 @@ target_link_libraries(vdb_cascade_tests
 )
 gtest_discover_tests(vdb_cascade_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS "unit;differential")
 
+add_executable(vdb_query_plan_tests unit/lsm/query_plan_test.cpp)
+target_link_libraries(vdb_query_plan_tests
+    PRIVATE
+        vdb::lsm
+        vdb_build_options
+        vdb_sanitizers
+        GTest::gtest_main
+)
+gtest_discover_tests(vdb_query_plan_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
+add_executable(vdb_lsm_test_doubles_tests unit/lsm/lsm_test_doubles_test.cpp)
+target_link_libraries(vdb_lsm_test_doubles_tests
+    PRIVATE
+        vdb::lsm
+        vdb_build_options
+        vdb_sanitizers
+        Threads::Threads
+        GTest::gtest_main
+)
+gtest_discover_tests(vdb_lsm_test_doubles_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
 add_executable(vdb_lsm_index_tests
     unit/lsm/lsm_index_test.cpp
     unit/lsm/lsm_tombstone_integration_test.cpp
@@ -268,3 +291,17 @@ target_link_libraries(vdb_lsm_segment_read_test
 target_compile_definitions(vdb_lsm_segment_read_test PRIVATE
     VDB_VECTOR_STORE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/vector_store")
 gtest_discover_tests(vdb_lsm_segment_read_test DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
+add_executable(vdb_lsm_oracle differential/lsm_oracle.cpp)
+target_include_directories(vdb_lsm_oracle PRIVATE unit/lsm)
+target_link_libraries(vdb_lsm_oracle
+    PRIVATE
+        vdb::lsm
+        vdb_build_options
+        vdb_sanitizers
+        Threads::Threads
+        GTest::gtest_main
+)
+target_compile_definitions(vdb_lsm_oracle PRIVATE
+    VDB_LSM_ORACLE_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/lsm_oracle.vdbfixture")
+gtest_discover_tests(vdb_lsm_oracle DISCOVERY_MODE PRE_TEST PROPERTIES LABELS differential)

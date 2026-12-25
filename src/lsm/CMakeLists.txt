@@ -1,6 +1,7 @@
 add_library(vdb_lsm STATIC
     cascade.cpp
     lsm_index.cpp
+    query_plan.cpp
     tombstones.cpp
 )
 add_library(vdb::lsm ALIAS vdb_lsm)
