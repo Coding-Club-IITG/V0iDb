@@ -6,10 +6,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <thread>
@@ -142,6 +144,16 @@ class ScriptedReclaimMergeBackend final : public MergeBackend {
         : forced_reclaimed_(std::move(forced_reclaimed)), duplicate_entry_(duplicate_entry) {}
 
     MergeTaskResult execute(const MergeTaskSpec& spec) override {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (const auto* ts = dynamic_cast<const TombstoneSnapshot*>(spec.tombstones.get());
+                ts != nullptr) {
+                const auto vec_or = ts->to_vector();
+                if (vec_or.ok()) {
+                    captured_spec_tombstones_ = vec_or.value();
+                }
+            }
+        }
         MergeTaskResult res;
         res.state = MergeOutcomeState::succeeded_committed;
         std::vector<StoredRow> surviving;
@@ -178,9 +190,88 @@ class ScriptedReclaimMergeBackend final : public MergeBackend {
         return res;
     }
 
+    std::vector<VecId> captured_spec_tombstones() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return captured_spec_tombstones_;
+    }
+
   private:
     std::vector<VecId> forced_reclaimed_;
     bool duplicate_entry_;
+    mutable std::mutex mu_;
+    std::vector<VecId> captured_spec_tombstones_;
+};
+
+class PausedFailedMergeBackend final : public MergeBackend {
+  public:
+    PausedFailedMergeBackend(std::promise<void>& paused, std::shared_future<void> release)
+        : paused_(paused), release_(std::move(release)) {}
+
+    MergeTaskResult execute(const MergeTaskSpec& /*spec*/) override {
+        paused_.set_value();
+        release_.wait();
+        MergeTaskResult res;
+        res.state = MergeOutcomeState::failed_before_commit;
+        res.status = {StatusCode::io_error, "late pre-commit failure"};
+        return res;
+    }
+
+  private:
+    std::promise<void>& paused_;
+    std::shared_future<void> release_;
+};
+
+// Releases a paused worker thread before joining it, even if a test assertion returns early.
+class PausedThreadGuard {
+  public:
+    PausedThreadGuard(std::promise<void>& release_promise, std::thread& thread)
+        : release_promise_(release_promise), thread_(thread) {}
+    PausedThreadGuard(const PausedThreadGuard&) = delete;
+    PausedThreadGuard& operator=(const PausedThreadGuard&) = delete;
+    ~PausedThreadGuard() {
+        try {
+            release_and_join();
+        } catch (...) { // NOLINT(bugprone-empty-catch)
+            // Destructor must not throw during test unwinding.
+        }
+    }
+
+    void release_and_join() {
+        if (!released_) {
+            released_ = true;
+            release_promise_.set_value();
+        }
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+  private:
+    std::promise<void>& release_promise_;
+    std::thread& thread_;
+    bool released_ = false;
+};
+
+class ReaderJoinGuard {
+  public:
+    ReaderJoinGuard(std::atomic<bool>& stop, std::vector<std::thread>& threads)
+        : stop_(stop), threads_(threads) {}
+    ReaderJoinGuard(const ReaderJoinGuard&) = delete;
+    ReaderJoinGuard& operator=(const ReaderJoinGuard&) = delete;
+    ~ReaderJoinGuard() { stop_and_join(); }
+
+    void stop_and_join() {
+        stop_.store(true, std::memory_order_release);
+        for (auto& thread : threads_) {
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    }
+
+  private:
+    std::atomic<bool>& stop_;
+    std::vector<std::thread>& threads_;
 };
 
 TEST(LsmTombstoneIntegrationTest, InitialGenerationIsEmptyImmutableTombstoneSnapshot) {
@@ -290,12 +381,16 @@ TEST(LsmTombstoneIntegrationTest,
     ASSERT_TRUE(h.index->insert(make_vec(4, 1), 1, make_meta("old1")).ok());
     ASSERT_TRUE(h.index->insert(make_vec(4, 2), 2, make_meta("live2")).ok()); // Seal 1.
     ASSERT_TRUE(h.index->insert(make_vec(4, 3), 3, make_meta("live3")).ok());
+    // Defer merge submission until {1, 4, 5} are tombstoned so spec.tombstones matches the
+    // reclaimed IDs returned by ScriptedReclaimMergeBackend.
+    h.executor->fail_next_submit();
     ASSERT_TRUE(h.index->insert(make_vec(4, 4), 4, make_meta("old4")).ok()); // Seal 2.
     ASSERT_TRUE(h.index->insert(make_vec(4, 5), 5, make_meta("unrelated")).ok());
 
     ASSERT_TRUE(h.index->remove(1).ok());
     ASSERT_TRUE(h.index->remove(4).ok());
     ASSERT_TRUE(h.index->remove(5).ok()); // Unrelated active tombstone.
+    ASSERT_TRUE(h.index->schedule_merges().ok());
 
     auto old_snap_or = h.index->snapshot();
     ASSERT_TRUE(old_snap_or.ok());
@@ -306,6 +401,7 @@ TEST(LsmTombstoneIntegrationTest,
     // Run queued L0->L1 merge reclaiming {4, 1}.
     EXPECT_EQ(h.executor->run_all(), 1U);
     EXPECT_FALSE(h.index->is_poisoned());
+    EXPECT_EQ(scripted->captured_spec_tombstones(), (std::vector<VecId>{1, 4, 5}));
 
     auto new_snap_or = h.index->snapshot();
     ASSERT_TRUE(new_snap_or.ok());
@@ -326,6 +422,20 @@ TEST(LsmTombstoneIntegrationTest,
     EXPECT_EQ(h.index->metadata_copy(1).value(), make_meta("new1"));
     EXPECT_EQ(h.index->metadata_copy(4).value(), make_meta("new4"));
     EXPECT_EQ(h.index->metadata_copy(5).status().code(), StatusCode::not_found);
+
+    // Deleting an unrelated ID after reinsertion must not revive retired tombstones {1, 4}.
+    // Skip scheduling a second merge against the hardcoded scripted backend.
+    h.executor->fail_next_submit();
+    ASSERT_TRUE(h.index->insert(make_vec(4, 6), 6, make_meta("later-del")).ok());
+    ASSERT_TRUE(h.index->remove(6).ok());
+    auto after_later_del = h.index->snapshot();
+    ASSERT_TRUE(after_later_del.ok());
+    EXPECT_EQ(tombstone_ids(after_later_del.value()), (std::vector<VecId>{5, 6}));
+    EXPECT_EQ(total_live_count(after_later_del.value()), 4U);
+    EXPECT_EQ(live_ids_in(after_later_del.value()), (std::vector<VecId>{1, 2, 3, 4}));
+    EXPECT_EQ(h.index->metadata_copy(1).value(), make_meta("new1"));
+    EXPECT_EQ(h.index->metadata_copy(4).value(), make_meta("new4"));
+    EXPECT_EQ(h.index->metadata_copy(6).status().code(), StatusCode::not_found);
 }
 
 TEST(LsmTombstoneIntegrationTest, DeleteDuringMergeAndEmptyReplacementPreserveUnrelated) {
@@ -348,11 +458,12 @@ TEST(LsmTombstoneIntegrationTest, DeleteDuringMergeAndEmptyReplacementPreserveUn
     });
 
     std::thread merge_thread([&]() { EXPECT_TRUE(h.executor->run_next()); });
-    paused_fut.wait();
+    PausedThreadGuard merge_guard(release, merge_thread);
+    ASSERT_EQ(paused_fut.wait_for(std::chrono::seconds(10)), std::future_status::ready);
     // Delete ID 2 AFTER merge captured its tombstone snapshot.
     ASSERT_TRUE(h.index->remove(2).ok());
-    release.set_value();
-    merge_thread.join();
+    merge_guard.release_and_join();
+    h.backend->set_before_return_hook({});
 
     auto after_merge = h.index->snapshot();
     ASSERT_TRUE(after_merge.ok());
@@ -446,6 +557,96 @@ TEST(LsmTombstoneIntegrationTest, MergeFailuresAndInvalidReclaimedIdsHandleTombs
     }
 }
 
+TEST(LsmTombstoneIntegrationTest, LateMergeCompletingAfterPoisonDoesNotMutateState) {
+    // Late succeeded_committed merge after poison must keep pre-poison state intact and report
+    // the sticky poison status rather than retiring tombstones or publishing a replacement.
+    {
+        auto h = IntegrationHarness::create({.seal_threshold = 2,
+                                             .durability = Durability::sync_on_write,
+                                             .max_pending_merges = 2});
+        ASSERT_TRUE(h.index->insert(make_vec(4, 1), 1).ok());
+        ASSERT_TRUE(h.index->insert(make_vec(4, 2), 2).ok()); // Seal 1.
+        ASSERT_TRUE(h.index->remove(1).ok());
+        ASSERT_TRUE(h.index->insert(make_vec(4, 3), 3).ok());
+        ASSERT_TRUE(h.index->insert(make_vec(4, 4), 4).ok()); // Seal 2 -> merge queued.
+        ASSERT_TRUE(h.index->insert(make_vec(4, 5), 5).ok());
+
+        std::promise<void> paused;
+        std::promise<void> release;
+        std::future<void> paused_fut = paused.get_future();
+        std::shared_future<void> release_fut = release.get_future().share();
+        h.backend->set_before_return_hook([&]() {
+            paused.set_value();
+            release_fut.wait();
+        });
+
+        std::thread merge_thread([&]() { EXPECT_TRUE(h.executor->run_next()); });
+        PausedThreadGuard merge_guard(release, merge_thread);
+        ASSERT_EQ(paused_fut.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+
+        // Poison the core while the merge is paused inside execute().
+        h.wal->fail_next_flush();
+        EXPECT_EQ(h.index->insert(make_vec(4, 6), 6).code(), StatusCode::io_error);
+        ASSERT_TRUE(h.index->is_poisoned());
+        auto pre_release_snap = h.index->snapshot();
+        ASSERT_TRUE(pre_release_snap.ok());
+        const std::size_t pre_units = pre_release_snap.value().units.size();
+
+        merge_guard.release_and_join();
+        h.backend->set_before_return_hook({});
+
+        EXPECT_TRUE(h.index->is_poisoned());
+        EXPECT_EQ(h.index->shutdown(true).code(), StatusCode::io_error);
+        auto post_release_snap = h.index->snapshot();
+        ASSERT_TRUE(post_release_snap.ok());
+        EXPECT_EQ(post_release_snap.value().units.size(), pre_units);
+        EXPECT_EQ(tombstone_ids(post_release_snap.value()), (std::vector<VecId>{1}));
+        EXPECT_EQ(total_live_count(post_release_snap.value()), 4U);
+        EXPECT_EQ(live_ids_in(post_release_snap.value()), (std::vector<VecId>{2, 3, 4, 5}));
+        EXPECT_EQ(h.index->cascade_metrics().committed_merges, 0U);
+        EXPECT_EQ(h.index->cascade_metrics().aborted_merges, 0U);
+    }
+
+    // Late failed_before_commit merge after poison aborts its reservation without clearing poison.
+    {
+        std::promise<void> paused;
+        std::promise<void> release;
+        std::future<void> paused_fut = paused.get_future();
+        std::shared_future<void> release_fut = release.get_future().share();
+        auto failing_backend = std::make_shared<PausedFailedMergeBackend>(paused, release_fut);
+
+        auto h = IntegrationHarness::create(
+            {.seal_threshold = 2, .durability = Durability::sync_on_write, .max_pending_merges = 2},
+            false, failing_backend);
+        ASSERT_TRUE(h.index->insert(make_vec(4, 1), 1).ok());
+        ASSERT_TRUE(h.index->insert(make_vec(4, 2), 2).ok()); // Seal 1.
+        ASSERT_TRUE(h.index->remove(1).ok());
+        ASSERT_TRUE(h.index->insert(make_vec(4, 3), 3).ok());
+        ASSERT_TRUE(h.index->insert(make_vec(4, 4), 4).ok()); // Seal 2 -> merge queued.
+        ASSERT_TRUE(h.index->insert(make_vec(4, 5), 5).ok());
+
+        std::thread merge_thread([&]() { EXPECT_TRUE(h.executor->run_next()); });
+        PausedThreadGuard merge_guard(release, merge_thread);
+        ASSERT_EQ(paused_fut.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+
+        h.wal->fail_next_flush();
+        EXPECT_EQ(h.index->remove(2).code(), StatusCode::io_error);
+        ASSERT_TRUE(h.index->is_poisoned());
+
+        merge_guard.release_and_join();
+
+        EXPECT_TRUE(h.index->is_poisoned());
+        EXPECT_EQ(h.index->shutdown(true).code(), StatusCode::io_error);
+        auto post_release_snap = h.index->snapshot();
+        ASSERT_TRUE(post_release_snap.ok());
+        EXPECT_EQ(tombstone_ids(post_release_snap.value()), (std::vector<VecId>{1}));
+        EXPECT_EQ(total_live_count(post_release_snap.value()), 4U);
+        EXPECT_EQ(live_ids_in(post_release_snap.value()), (std::vector<VecId>{2, 3, 4, 5}));
+        EXPECT_EQ(h.index->cascade_metrics().committed_merges, 0U);
+        EXPECT_EQ(h.index->cascade_metrics().aborted_merges, 1U);
+    }
+}
+
 TEST(LsmTombstoneIntegrationTest, SingleWriterConcurrentReadersObserveCoherentSnapshots) {
     auto h = IntegrationHarness::create({.seal_threshold = 4,
                                          .backpressure = Backpressure::reject_inserts,
@@ -455,6 +656,7 @@ TEST(LsmTombstoneIntegrationTest, SingleWriterConcurrentReadersObserveCoherentSn
     std::atomic<bool> stop{false};
     std::atomic<bool> coherent{true};
     std::vector<std::thread> readers;
+    ReaderJoinGuard reader_guard(stop, readers);
     readers.reserve(4);
     for (int t = 0; t < 4; ++t) {
         readers.emplace_back([&]() {
@@ -526,10 +728,7 @@ TEST(LsmTombstoneIntegrationTest, SingleWriterConcurrentReadersObserveCoherentSn
         }
     }
 
-    stop.store(true, std::memory_order_release);
-    for (auto& reader : readers) {
-        reader.join();
-    }
+    reader_guard.stop_and_join();
     EXPECT_TRUE(coherent.load());
     EXPECT_FALSE(h.index->is_poisoned());
 }

@@ -7,6 +7,7 @@
 #include <future>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -982,140 +983,202 @@ Status CoreLsmIndex::apply_merge_result(const std::shared_ptr<CoreState>& state,
         return err;
     }
 
-    std::unordered_set<SegmentId> input_id_set;
-    input_id_set.reserve(spec.inputs.size());
-    for (const auto& input : spec.inputs) {
-        input_id_set.insert(input.id);
-    }
-
-    // Every reclaimed ID must belong to this job's inputs and be currently tombstoned.
-    std::unordered_set<VecId> reclaimed_set;
-    std::vector<VecId> reclaimed_vec;
-    reclaimed_set.reserve(result.reclaimed_ids.size());
-    reclaimed_vec.reserve(result.reclaimed_ids.size());
-    for (const VecId id : result.reclaimed_ids) {
-        const auto owner_it = state->id_owner.find(id);
-        if (owner_it == state->id_owner.end() || !input_id_set.contains(owner_it->second) ||
-            !state->current_tombstones->contains(id)) {
-            const Status err{StatusCode::internal, "merge attempted to reclaim live or foreign id"};
+    // Everything below runs after durable commit (succeeded_committed); any exception must poison
+    // the core rather than escaping with an apparently healthy state.
+    try {
+        if (spec.inputs.empty()) {
+            const Status err{StatusCode::internal, "merge spec has no inputs"};
             state->last_merge_status = err;
             state->poison_locked(err);
             state->cv.notify_all();
             return err;
         }
-        if (reclaimed_set.insert(id).second) {
-            reclaimed_vec.push_back(id);
-        }
-    }
-
-    std::vector<VecId> surviving_ids;
-    std::uint64_t surviving_live = 0;
-    for (const auto& input : spec.inputs) {
-        const auto seg_it = state->sealed_segments.find(input.id);
-        if (seg_it == state->sealed_segments.end()) {
-            const Status err{StatusCode::internal, "merge input disappeared before commit"};
+        if (!result.empty_replacement && state->sealed_segments.contains(spec.output_id)) {
+            const Status err{StatusCode::internal, "merge output segment id already exists"};
             state->last_merge_status = err;
             state->poison_locked(err);
             state->cv.notify_all();
             return err;
         }
-        for (const VecId id : seg_it->second.physical_ids) {
-            if (!reclaimed_set.contains(id)) {
-                if (!state->id_owner.contains(id)) {
-                    const Status err{StatusCode::internal,
-                                     "surviving merge id missing from owner map"};
-                    state->last_merge_status = err;
-                    state->poison_locked(err);
-                    state->cv.notify_all();
-                    return err;
-                }
-                surviving_ids.push_back(id);
-                if (!state->current_tombstones->contains(id)) {
-                    ++surviving_live;
+
+        std::unordered_set<SegmentId> input_id_set;
+        input_id_set.reserve(spec.inputs.size());
+        for (const auto& input : spec.inputs) {
+            input_id_set.insert(input.id);
+        }
+
+        // Every reclaimed ID must belong to this job's inputs and be currently tombstoned.
+        std::unordered_set<VecId> reclaimed_set;
+        std::vector<VecId> reclaimed_vec;
+        reclaimed_set.reserve(result.reclaimed_ids.size());
+        reclaimed_vec.reserve(result.reclaimed_ids.size());
+        for (const VecId id : result.reclaimed_ids) {
+            const auto owner_it = state->id_owner.find(id);
+            if (owner_it == state->id_owner.end() || !input_id_set.contains(owner_it->second) ||
+                !state->current_tombstones->contains(id)) {
+                const Status err{StatusCode::internal,
+                                 "merge attempted to reclaim live or foreign id"};
+                state->last_merge_status = err;
+                state->poison_locked(err);
+                state->cv.notify_all();
+                return err;
+            }
+            if (reclaimed_set.insert(id).second) {
+                reclaimed_vec.push_back(id);
+            }
+        }
+
+        std::vector<VecId> surviving_ids;
+        std::uint64_t surviving_live = 0;
+        for (const auto& input : spec.inputs) {
+            const auto seg_it = state->sealed_segments.find(input.id);
+            if (seg_it == state->sealed_segments.end()) {
+                const Status err{StatusCode::internal, "merge input disappeared before commit"};
+                state->last_merge_status = err;
+                state->poison_locked(err);
+                state->cv.notify_all();
+                return err;
+            }
+            for (const VecId id : seg_it->second.physical_ids) {
+                if (!reclaimed_set.contains(id)) {
+                    if (!state->id_owner.contains(id)) {
+                        const Status err{StatusCode::internal,
+                                         "surviving merge id missing from owner map"};
+                        state->last_merge_status = err;
+                        state->poison_locked(err);
+                        state->cv.notify_all();
+                        return err;
+                    }
+                    surviving_ids.push_back(id);
+                    if (!state->current_tombstones->contains(id)) {
+                        ++surviving_live;
+                    }
                 }
             }
         }
-    }
 
-    if (result.empty_replacement && !surviving_ids.empty()) {
-        const Status err{StatusCode::internal,
-                         "empty replacement dropped un-reclaimed physical ids"};
+        if (result.empty_replacement && !surviving_ids.empty()) {
+            const Status err{StatusCode::internal,
+                             "empty replacement dropped un-reclaimed physical ids"};
+            state->last_merge_status = err;
+            state->poison_locked(err);
+            state->cv.notify_all();
+            return err;
+        }
+
+        std::shared_ptr<const TombstoneSnapshot> next_tombstones;
+        if (!reclaimed_vec.empty()) {
+            // Retire once via the mutable owner; TombstoneSnapshot::without() does not update
+            // TombstoneSet and would allow later add() calls to revive retired markers.
+            if (auto retire_status = state->tombstones.retire_batch(reclaimed_vec);
+                !retire_status.ok()) {
+                state->last_merge_status = retire_status;
+                state->poison_locked(retire_status);
+                state->cv.notify_all();
+                return retire_status;
+            }
+            auto next_snap_or = state->tombstones.snapshot();
+            if (!next_snap_or.ok() || !next_snap_or.value()) {
+                const Status err =
+                    !next_snap_or.ok()
+                        ? next_snap_or.status()
+                        : Status{StatusCode::internal, "tombstone set returned null snapshot"};
+                state->last_merge_status = err;
+                state->poison_locked(err);
+                state->cv.notify_all();
+                return err;
+            }
+            next_tombstones = std::move(next_snap_or).value();
+        }
+
+        Status commit_status;
+        if (result.empty_replacement) {
+            commit_status = state->cascade.commit_empty_replacement(spec.job_id);
+        } else {
+            commit_status = state->cascade.commit_job(CommitRequest{
+                spec.job_id, spec.output_id, spec.output_level, surviving_ids.size()});
+        }
+        if (!commit_status.ok()) {
+            state->last_merge_status = commit_status;
+            state->poison_locked(commit_status);
+            state->cv.notify_all();
+            return commit_status;
+        }
+
+        // Publish in-memory state. For non-empty replacements, reuse an existing input node via
+        // extract()/insert() instead of reserve()+emplace() so no new map node is allocated and
+        // size stays <= old size (avoiding rehashing). C++20 does not declare unordered_map::find,
+        // erase(key), or insert(node_type&&) unconditionally noexcept because generic hash/equal
+        // functors can throw; SegmentId/VecId use std::hash/std::equal_to on std::uint64_t, and
+        // the enclosing catch still poisons the core on any unexpected throw.
+        if (result.empty_replacement) {
+            for (const auto& input : spec.inputs) {
+                state->sealed_segments.erase(input.id);
+            }
+            for (const VecId id : reclaimed_vec) {
+                state->id_owner.erase(id);
+            }
+            if (next_tombstones) {
+                state->current_tombstones = std::move(next_tombstones);
+            }
+        } else {
+            const auto first_seg_it = state->sealed_segments.find(spec.inputs.front().id);
+            if (first_seg_it == state->sealed_segments.end()) {
+                const Status err{StatusCode::internal, "merge input disappeared during publish"};
+                state->last_merge_status = err;
+                state->poison_locked(err);
+                state->cv.notify_all();
+                return err;
+            }
+            auto reused_seg_node = state->sealed_segments.extract(first_seg_it);
+            for (std::size_t i = 1; i < spec.inputs.size(); ++i) {
+                state->sealed_segments.erase(spec.inputs[i].id);
+            }
+            for (const VecId id : reclaimed_vec) {
+                state->id_owner.erase(id);
+            }
+            for (const VecId id : surviving_ids) {
+                if (const auto owner_it = state->id_owner.find(id);
+                    owner_it != state->id_owner.end()) {
+                    owner_it->second = spec.output_id;
+                }
+            }
+            SealedSegmentRecord out;
+            out.segment = result.replacement;
+            out.level = spec.output_level;
+            out.live_vectors = surviving_live;
+            out.physical_ids = std::move(surviving_ids);
+            reused_seg_node.key() = spec.output_id;
+            reused_seg_node.mapped() = std::move(out);
+            if (const auto ins = state->sealed_segments.insert(std::move(reused_seg_node));
+                !ins.inserted) {
+                const Status err{StatusCode::internal, "failed to publish replacement segment"};
+                state->last_merge_status = err;
+                state->poison_locked(err);
+                state->cv.notify_all();
+                return err;
+            }
+            if (next_tombstones) {
+                state->current_tombstones = std::move(next_tombstones);
+            }
+        }
+
+        state->last_merge_status = {};
+        state->cv.notify_all();
+        return {};
+    } catch (const std::bad_alloc&) {
+        const Status err{StatusCode::resource_exhausted, "merge oom"};
+        state->last_merge_status = err;
+        state->poison_locked(err);
+        state->cv.notify_all();
+        return err;
+    } catch (...) {
+        const Status err{StatusCode::internal, "merge threw"};
         state->last_merge_status = err;
         state->poison_locked(err);
         state->cv.notify_all();
         return err;
     }
-
-    if (!result.empty_replacement) {
-        // Reserve before retiring tombstones or committing cascade so emplace cannot rehash.
-        state->sealed_segments.reserve(state->sealed_segments.size() + 1);
-    }
-
-    std::shared_ptr<const TombstoneSnapshot> next_tombstones;
-    if (!reclaimed_vec.empty()) {
-        // Retire once via the mutable owner; TombstoneSnapshot::without() does not update
-        // TombstoneSet and would allow later add() calls to revive retired markers.
-        if (auto retire_status = state->tombstones.retire_batch(reclaimed_vec);
-            !retire_status.ok()) {
-            state->last_merge_status = retire_status;
-            state->poison_locked(retire_status);
-            state->cv.notify_all();
-            return retire_status;
-        }
-        auto next_snap_or = state->tombstones.snapshot();
-        if (!next_snap_or.ok() || !next_snap_or.value()) {
-            const Status err = !next_snap_or.ok() ? next_snap_or.status()
-                                                  : Status{StatusCode::internal,
-                                                           "tombstone set returned null snapshot"};
-            state->last_merge_status = err;
-            state->poison_locked(err);
-            state->cv.notify_all();
-            return err;
-        }
-        next_tombstones = std::move(next_snap_or).value();
-    }
-
-    Status commit_status;
-    if (result.empty_replacement) {
-        commit_status = state->cascade.commit_empty_replacement(spec.job_id);
-    } else {
-        commit_status = state->cascade.commit_job(
-            CommitRequest{spec.job_id, spec.output_id, spec.output_level, surviving_ids.size()});
-    }
-    if (!commit_status.ok()) {
-        state->last_merge_status = commit_status;
-        state->poison_locked(commit_status);
-        state->cv.notify_all();
-        return commit_status;
-    }
-
-    for (const auto& input : spec.inputs) {
-        state->sealed_segments.erase(input.id);
-    }
-    for (const VecId id : reclaimed_vec) {
-        state->id_owner.erase(id);
-    }
-    if (next_tombstones) {
-        state->current_tombstones = std::move(next_tombstones);
-    }
-
-    if (!result.empty_replacement) {
-        for (const VecId id : surviving_ids) {
-            if (const auto owner_it = state->id_owner.find(id); owner_it != state->id_owner.end()) {
-                owner_it->second = spec.output_id;
-            }
-        }
-        SealedSegmentRecord out;
-        out.segment = result.replacement;
-        out.level = spec.output_level;
-        out.live_vectors = surviving_live;
-        out.physical_ids = std::move(surviving_ids);
-        state->sealed_segments.emplace(spec.output_id, std::move(out));
-    }
-
-    state->last_merge_status = {};
-    state->cv.notify_all();
-    return {};
 }
 
 std::size_t CoreLsmIndex::pending_merge_count() const {

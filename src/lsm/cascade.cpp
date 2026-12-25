@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <limits>
 #include <string>
-#include <unordered_set>
 
 namespace vdb::lsm {
 namespace {
@@ -203,12 +202,13 @@ StatusOr<std::uint64_t> Cascade::compute_input_vectors(const MergeJob& job) cons
 }
 
 void Cascade::erase_inputs_locked(const MergeJob& job) {
-    std::unordered_set<SegmentId> to_remove(job.input_ids.begin(), job.input_ids.end());
     auto bucket_it = levels_.find(job.input_level);
     if (bucket_it != levels_.end()) {
         auto& entries = bucket_it->second;
-        std::erase_if(entries,
-                      [&to_remove](const CascadeEntry& e) { return to_remove.contains(e.id); });
+        std::erase_if(entries, [&job](const CascadeEntry& e) {
+            return std::find(job.input_ids.begin(), job.input_ids.end(), e.id) !=
+                   job.input_ids.end();
+        });
         if (entries.empty()) {
             levels_.erase(bucket_it);
         }
@@ -224,9 +224,12 @@ Status Cascade::commit_job(const CommitRequest& request) {
         return {StatusCode::not_found,
                 "stale or unknown merge job id " + std::to_string(request.job_id)};
     }
-    const MergeJob job = job_it->second;
+    const MergeJob& job = job_it->second;
     if (request.output_level != job.output_level) {
         return {StatusCode::invalid_argument, "replacement output_level does not match job"};
+    }
+    if (job.input_ids.empty()) {
+        return {StatusCode::internal, "pending job has no inputs"};
     }
     if (auto status = check_can_insert_id(request.replacement_id); !status.ok()) {
         return status;
@@ -243,7 +246,36 @@ Status Cascade::commit_job(const CommitRequest& request) {
         return {StatusCode::resource_exhausted, "cascade commit metrics overflow"};
     }
 
-    erase_inputs_locked(job);
+    const auto input_bucket_it = levels_.find(job.input_level);
+    if (input_bucket_it == levels_.end()) {
+        return {StatusCode::internal, "pending job input level missing"};
+    }
+    for (const SegmentId input_id : job.input_ids) {
+        if (!id_to_level_.contains(input_id)) {
+            return {StatusCode::internal, "pending job input missing from id map"};
+        }
+    }
+    const auto first_owner_it = id_to_level_.find(job.input_ids.front());
+    if (first_owner_it == id_to_level_.end()) {
+        return {StatusCode::internal, "pending job input missing from id map"};
+    }
+
+    // Perform destination bucket allocation and vector reservation before mutating any existing
+    // entry. If try_emplace() or reserve() throws, BucketRollback removes a newly inserted empty
+    // bucket so Cascade stays unchanged.
+    auto [out_bucket_it, inserted_bucket] = levels_.try_emplace(request.output_level);
+    struct BucketRollback {
+        std::map<std::uint32_t, std::vector<CascadeEntry>>& levels;
+        std::map<std::uint32_t, std::vector<CascadeEntry>>::iterator it;
+        bool active;
+        ~BucketRollback() {
+            if (active) {
+                levels.erase(it);
+            }
+        }
+    } bucket_rollback{levels_, out_bucket_it, inserted_bucket};
+
+    out_bucket_it->second.reserve(out_bucket_it->second.size() + 1);
 
     CascadeEntry replacement;
     replacement.id = request.replacement_id;
@@ -252,8 +284,31 @@ Status Cascade::commit_job(const CommitRequest& request) {
     replacement.reserved_by = 0;
     replacement.registration_seq = next_seq_;
 
-    levels_[request.output_level].push_back(replacement);
-    id_to_level_.emplace(request.replacement_id, request.output_level);
+    // Commit phase: vector capacity is already reserved and an existing id_to_level_ node is
+    // reused via extract()/insert(), avoiding new node allocations and bucket rehashing (size
+    // stays <= old size). Note: std::unordered_map::erase(key) and insert(node_type&&) are not
+    // declared unconditionally noexcept by C++20 because generic hash/equality functors may throw;
+    // SegmentId uses std::hash/std::equal_to on std::uint64_t.
+    out_bucket_it->second.push_back(replacement);
+    bucket_rollback.active = false;
+
+    auto& input_entries = input_bucket_it->second;
+    std::erase_if(input_entries, [&job](const CascadeEntry& e) {
+        return std::find(job.input_ids.begin(), job.input_ids.end(), e.id) != job.input_ids.end();
+    });
+    if (job.input_level != request.output_level && input_entries.empty()) {
+        levels_.erase(input_bucket_it);
+    }
+
+    auto reused_node = id_to_level_.extract(first_owner_it);
+    for (std::size_t i = 1; i < job.input_ids.size(); ++i) {
+        id_to_level_.erase(job.input_ids[i]);
+    }
+    reused_node.key() = request.replacement_id;
+    reused_node.mapped() = request.output_level;
+    if (const auto ins = id_to_level_.insert(std::move(reused_node)); !ins.inserted) {
+        return {StatusCode::internal, "failed to publish replacement id in cascade"};
+    }
     pending_jobs_.erase(job_it);
 
     ++next_seq_;
@@ -268,7 +323,7 @@ Status Cascade::commit_empty_replacement(MergeJobId job_id) {
     if (job_it == pending_jobs_.end()) {
         return {StatusCode::not_found, "stale or unknown merge job id " + std::to_string(job_id)};
     }
-    const MergeJob job = job_it->second;
+    const MergeJob& job = job_it->second;
     const auto input_total_or = compute_input_vectors(job);
     if (!input_total_or.ok()) {
         return input_total_or.status();
