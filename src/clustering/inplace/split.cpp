@@ -2,6 +2,7 @@
 
 #include "centroid_distance.hpp"
 #include "hierarchy_patch.hpp"
+#include "nearest_index.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -157,13 +158,16 @@ Status split_once(ActiveState& st, PostingId p, const SplitOptions& opt, SplitRe
     SplitEvent ev;
     ev.removed = p;
     ev.child_a = p;
+    auto old_nearest = nearest_index_take(st, p);
+    if (!old_nearest.ok()) {
+        return old_nearest.status();
+    }
+    ev.old_nearest_of = std::move(old_nearest).value();
     {
         Posting& post = st.postings[p];
         ev.old_owned = std::move(post.owned);
-        ev.old_nearest_of = std::move(post.nearest_of);
         ev.old_overlap_rows = std::move(post.overlap_rows);
         post.owned = std::move(tm.a_rows);
-        post.nearest_of.clear();
         post.overlap_rows.clear();
         post.overlap_distances.clear();
         post.centroid = std::move(tm.a_centroid);

@@ -1,6 +1,7 @@
 #include "repair.hpp"
 
 #include "centroid_distance.hpp"
+#include "nearest_index.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -41,12 +42,6 @@ struct OverlapDelta {
     RowId row;
     std::uint8_t add; // 0 remove, 1 add: removes sort first for the same (posting, row)
     CentroidDistance distance;
-};
-
-struct ReverseDelta {
-    PostingId posting;
-    RowId row;
-    std::uint8_t add;
 };
 
 bool same_bits(float a, float b) noexcept {
@@ -105,7 +100,8 @@ class Repairer {
         const Posting& a = st_.postings[ev_.child_a];
         const Posting& b = st_.postings[ev_.child_b];
         if (!a.overlap_rows.empty() || !b.overlap_rows.empty() || !a.overlap_distances.empty() ||
-            !b.overlap_distances.empty() || !a.nearest_of.empty() || !b.nearest_of.empty()) {
+            !b.overlap_distances.empty() || !nearest_index_is_empty(st_, ev_.child_a) ||
+            !nearest_index_is_empty(st_, ev_.child_b)) {
             return {StatusCode::failed_precondition,
                     "repair: children must start with empty lists"};
         }
@@ -398,16 +394,16 @@ class Repairer {
     Status apply() {
         const PostingId s = ev_.removed;
         std::vector<OverlapDelta> od;
-        std::vector<ReverseDelta> rd;
+        std::vector<NearestDelta> rd;
         for (UnitResult& res : results_) { // unit order, then row order within a unit
             for (RowUpdate& u : res.updates) {
                 VectorState& old = st_.rows[u.row];
                 diff_overlap(u.row, old, u.next, od);
                 if (old.nearest != u.next.nearest || old.nearest == s) {
                     if (old.nearest != s) {
-                        rd.push_back({old.nearest, u.row, 0});
+                        rd.push_back({old.nearest, u.row, false});
                     }
-                    rd.push_back({u.next.nearest, u.row, 1});
+                    rd.push_back({u.next.nearest, u.row, true});
                     stats_.nearest_changed += 1;
                 }
                 stats_.rows_changed += 1;
@@ -418,13 +414,10 @@ class Repairer {
         std::sort(od.begin(), od.end(), [](const OverlapDelta& x, const OverlapDelta& y) {
             return std::tie(x.posting, x.row, x.add) < std::tie(y.posting, y.row, y.add);
         });
-        std::sort(rd.begin(), rd.end(), [](const ReverseDelta& x, const ReverseDelta& y) {
-            return std::tie(x.posting, x.row, x.add) < std::tie(y.posting, y.row, y.add);
-        });
         if (Status st = apply_overlap(od); !st.ok()) {
             return st;
         }
-        return apply_reverse(rd);
+        return nearest_index_apply_deltas(st_, rd);
     }
 
     void diff_overlap(RowId r, const VectorState& old, const VectorState& next,
@@ -509,50 +502,6 @@ class Repairer {
             }
             list.swap(rows);
             post.overlap_distances.swap(distances);
-            g = e;
-        }
-        return {};
-    }
-
-    Status apply_reverse(const std::vector<ReverseDelta>& rd) {
-        std::size_t g = 0;
-        std::vector<RowId> merged;
-        while (g < rd.size()) {
-            const PostingId p = rd[g].posting;
-            std::size_t e = g;
-            while (e < rd.size() && rd[e].posting == p) {
-                ++e;
-            }
-            auto& list = st_.postings[p].nearest_of;
-            merged.clear();
-            merged.reserve(list.size() + (e - g));
-            std::size_t i = 0;
-            std::size_t k = g;
-            while (i < list.size() || k < e) {
-                if (k < e) {
-                    while (i < list.size() && list[i] < rd[k].row) {
-                        merged.push_back(list[i++]);
-                    }
-                    const bool present = i < list.size() && list[i] == rd[k].row;
-                    if (rd[k].add == 0) {
-                        if (!present) {
-                            return broken("R[" + std::to_string(p) + "] lacks row " +
-                                          std::to_string(rd[k].row));
-                        }
-                        ++i;
-                    } else {
-                        if (present) {
-                            return broken("R[" + std::to_string(p) + "] already has row " +
-                                          std::to_string(rd[k].row));
-                        }
-                        merged.push_back(rd[k].row);
-                    }
-                    ++k;
-                } else {
-                    merged.push_back(list[i++]);
-                }
-            }
-            list.swap(merged);
             g = e;
         }
         return {};
