@@ -4,8 +4,8 @@
 //
 // Status: mock-backed vertical slice for testing and team seam alignment.
 // Production factories for MutableSegment, SegmentBuilder, Wal, ThreadPool,
-// global Manifest, and Tombstones are not yet present on main. This class
-// does NOT ship default fake durability or claim production readiness.
+// and global Manifest are not yet present on main. Tombstones use vdb::lsm::TombstoneSet.
+// This class does NOT ship default fake durability or claim production readiness.
 
 #include "cascade.hpp"
 
