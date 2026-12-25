@@ -230,7 +230,10 @@ target_link_libraries(vdb_cascade_tests
 )
 gtest_discover_tests(vdb_cascade_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS "unit;differential")
 
-add_executable(vdb_lsm_index_tests unit/lsm/lsm_index_test.cpp)
+add_executable(vdb_lsm_index_tests
+    unit/lsm/lsm_index_test.cpp
+    unit/lsm/lsm_tombstone_integration_test.cpp
+)
 target_link_libraries(vdb_lsm_index_tests
     PRIVATE
         vdb::lsm

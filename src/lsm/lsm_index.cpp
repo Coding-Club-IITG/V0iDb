@@ -1,4 +1,5 @@
 #include "lsm_index.hpp"
+#include "tombstones.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -6,6 +7,7 @@
 #include <future>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -42,21 +44,6 @@ Status validate_config_local(const Config& config) {
         return {StatusCode::invalid_argument, "max_pending_merges must be positive"};
     }
     return {};
-}
-
-// Temporary minimal immutable Tombstones view used solely inside CoreLsmIndex
-// until Rudrajeet's src/lsm/tombstones.{hpp,cpp} lands.
-class SetTombstones final : public Tombstones {
-  public:
-    explicit SetTombstones(std::unordered_set<VecId> ids) : ids_(std::move(ids)) {}
-    bool contains(VecId id) const noexcept override { return ids_.contains(id); }
-
-  private:
-    std::unordered_set<VecId> ids_;
-};
-
-std::shared_ptr<const Tombstones> make_tombstone_snapshot(const std::unordered_set<VecId>& ids) {
-    return std::make_shared<SetTombstones>(ids);
 }
 
 struct SealedSegmentRecord {
@@ -106,8 +93,7 @@ struct CoreLsmIndex::CoreState {
               std::shared_ptr<MergeBackend> backend, SealPersistence on_seal)
         : config(cfg), active_factory(std::move(factory)), wal(std::move(wal_handle)),
           background_pool(pool), merge_backend(std::move(backend)),
-          seal_persistence(std::move(on_seal)), cascade(std::move(cascade_init)),
-          current_tombstones(make_tombstone_snapshot({})) {}
+          seal_persistence(std::move(on_seal)), cascade(std::move(cascade_init)) {}
 
     const Config config;
     MutableSegmentFactory active_factory;
@@ -131,8 +117,10 @@ struct CoreLsmIndex::CoreState {
     std::unordered_map<SegmentId, SealedSegmentRecord> sealed_segments;
     // Maps every physically present external ID (including tombstoned IDs) to its segment.
     std::unordered_map<VecId, SegmentId> id_owner;
-    std::unordered_set<VecId> tombstone_set;
-    std::shared_ptr<const Tombstones> current_tombstones;
+    // Lock order: CoreState::mu -> TombstoneSet::writer_mutex_ -> TombstoneSet::publish_mutex_.
+    // current_tombstones caches the latest coherent published generation under CoreState::mu.
+    TombstoneSet tombstones;
+    std::shared_ptr<const TombstoneSnapshot> current_tombstones;
 
     Lsn last_wal_lsn = 0;
     Lsn last_flushed_lsn = 0;
@@ -204,6 +192,15 @@ StatusOr<std::unique_ptr<CoreLsmIndex>> CoreLsmIndex::create(CoreLsmDependencies
         dependencies.config, std::move(cascade_or).value(), std::move(dependencies.active_factory),
         std::move(dependencies.wal), dependencies.background_pool,
         std::move(dependencies.merge_backend), std::move(dependencies.seal_persistence));
+
+    auto initial_tombstones_or = state->tombstones.snapshot();
+    if (!initial_tombstones_or.ok()) {
+        return initial_tombstones_or.status();
+    }
+    state->current_tombstones = std::move(initial_tombstones_or).value();
+    if (!state->current_tombstones) {
+        return Status{StatusCode::internal, "tombstone set returned null snapshot"};
+    }
 
     const SegmentId initial_id = state->next_segment_id++;
     auto active_or = state->active_factory(initial_id);
@@ -549,7 +546,7 @@ Status CoreLsmIndex::remove(VecId id) {
         if (!state_->id_owner.contains(id)) {
             return {StatusCode::not_found, "vector id not found: " + std::to_string(id)};
         }
-        if (state_->tombstone_set.contains(id)) {
+        if (state_->current_tombstones->contains(id)) {
             return {};
         }
     }
@@ -580,26 +577,57 @@ Status CoreLsmIndex::remove(VecId id) {
     }
 
     std::lock_guard<std::mutex> lock(state_->mu);
-    if (state_->tombstone_set.contains(id)) {
+    if (state_->poisoned) {
+        return state_->poison_status;
+    }
+    if (state_->current_tombstones->contains(id)) {
         return {};
     }
     // Re-resolve ownership in case a concurrent merge moved this ID while WAL ran.
     const auto owner_it = state_->id_owner.find(id);
     if (owner_it == state_->id_owner.end()) {
-        return {StatusCode::internal, "vector vanished before tombstone could be recorded"};
+        const Status err{StatusCode::internal,
+                         "vector vanished before tombstone could be recorded"};
+        state_->poison_locked(err);
+        state_->cv.notify_all();
+        return err;
     }
     const SegmentId owner_id = owner_it->second;
-    state_->tombstone_set.insert(id);
-    state_->current_tombstones = make_tombstone_snapshot(state_->tombstone_set);
-
+    std::uint64_t* live_count = nullptr;
     if (owner_id == state_->active_id && state_->active_segment) {
-        if (state_->active_live_vectors > 0) {
-            --state_->active_live_vectors;
-        }
+        live_count = &state_->active_live_vectors;
     } else if (const auto seg_it = state_->sealed_segments.find(owner_id);
-               seg_it != state_->sealed_segments.end() && seg_it->second.live_vectors > 0) {
-        --seg_it->second.live_vectors;
+               seg_it != state_->sealed_segments.end()) {
+        live_count = &seg_it->second.live_vectors;
     }
+    if (live_count == nullptr || *live_count == 0) {
+        const Status err{StatusCode::internal,
+                         "owning segment live count missing or already zero during remove"};
+        state_->poison_locked(err);
+        state_->cv.notify_all();
+        return err;
+    }
+
+    if (auto add_status = state_->tombstones.add(id); !add_status.ok()) {
+        state_->poison_locked(add_status);
+        state_->cv.notify_all();
+        return add_status;
+    }
+    auto next_snap_or = state_->tombstones.snapshot();
+    if (!next_snap_or.ok() || !next_snap_or.value()) {
+        // TombstoneSet advanced, while current_tombstones and live_count remain
+        // mutually coherent at the prior generation. Poison so no future mutation
+        // observes the diverged owner.
+        const Status err = !next_snap_or.ok() ? next_snap_or.status()
+                                              : Status{StatusCode::internal,
+                                                       "tombstone set returned null snapshot"};
+        state_->poison_locked(err);
+        state_->cv.notify_all();
+        return err;
+    }
+
+    state_->current_tombstones = std::move(next_snap_or).value();
+    --(*live_count);
     return {};
 }
 
@@ -638,7 +666,7 @@ StatusOr<std::vector<std::byte>> CoreLsmIndex::metadata_copy(VecId id) const {
     std::shared_ptr<const Segment> segment;
     {
         std::lock_guard<std::mutex> lock(state_->mu);
-        if (state_->tombstone_set.contains(id)) {
+        if (state_->current_tombstones->contains(id)) {
             return Status{StatusCode::not_found, "vector id is deleted"};
         }
         const auto owner_it = state_->id_owner.find(id);
@@ -901,6 +929,14 @@ Status CoreLsmIndex::apply_merge_result(const std::shared_ptr<CoreState>& state,
                                         const MergeTaskSpec& spec, const MergeTaskResult& result) {
     std::lock_guard<std::mutex> lock(state->mu);
 
+    if (state->poisoned) {
+        if (result.state == MergeOutcomeState::failed_before_commit) {
+            (void)state->cascade.abort_job(spec.job_id);
+        }
+        state->cv.notify_all();
+        return state->poison_status;
+    }
+
     if (result.state == MergeOutcomeState::failed_before_commit) {
         (void)state->cascade.abort_job(spec.job_id);
         const Status err = result.status.ok()
@@ -947,102 +983,202 @@ Status CoreLsmIndex::apply_merge_result(const std::shared_ptr<CoreState>& state,
         return err;
     }
 
-    std::unordered_set<SegmentId> input_id_set;
-    input_id_set.reserve(spec.inputs.size());
-    for (const auto& input : spec.inputs) {
-        input_id_set.insert(input.id);
-    }
-
-    // Every reclaimed ID must belong to this job's inputs and be currently tombstoned.
-    std::unordered_set<VecId> reclaimed_set;
-    reclaimed_set.reserve(result.reclaimed_ids.size());
-    for (const VecId id : result.reclaimed_ids) {
-        const auto owner_it = state->id_owner.find(id);
-        if (owner_it == state->id_owner.end() || !input_id_set.contains(owner_it->second) ||
-            !state->tombstone_set.contains(id)) {
-            const Status err{StatusCode::internal, "merge attempted to reclaim live or foreign id"};
+    // Everything below runs after durable commit (succeeded_committed); any exception must poison
+    // the core rather than escaping with an apparently healthy state.
+    try {
+        if (spec.inputs.empty()) {
+            const Status err{StatusCode::internal, "merge spec has no inputs"};
             state->last_merge_status = err;
             state->poison_locked(err);
             state->cv.notify_all();
             return err;
         }
-        reclaimed_set.insert(id);
-    }
-
-    std::vector<VecId> surviving_ids;
-    std::uint64_t surviving_live = 0;
-    for (const auto& input : spec.inputs) {
-        const auto seg_it = state->sealed_segments.find(input.id);
-        if (seg_it == state->sealed_segments.end()) {
-            const Status err{StatusCode::internal, "merge input disappeared before commit"};
+        if (!result.empty_replacement && state->sealed_segments.contains(spec.output_id)) {
+            const Status err{StatusCode::internal, "merge output segment id already exists"};
             state->last_merge_status = err;
             state->poison_locked(err);
             state->cv.notify_all();
             return err;
         }
-        for (const VecId id : seg_it->second.physical_ids) {
-            if (!reclaimed_set.contains(id)) {
-                surviving_ids.push_back(id);
-                if (!state->tombstone_set.contains(id)) {
-                    ++surviving_live;
+
+        std::unordered_set<SegmentId> input_id_set;
+        input_id_set.reserve(spec.inputs.size());
+        for (const auto& input : spec.inputs) {
+            input_id_set.insert(input.id);
+        }
+
+        // Every reclaimed ID must belong to this job's inputs and be currently tombstoned.
+        std::unordered_set<VecId> reclaimed_set;
+        std::vector<VecId> reclaimed_vec;
+        reclaimed_set.reserve(result.reclaimed_ids.size());
+        reclaimed_vec.reserve(result.reclaimed_ids.size());
+        for (const VecId id : result.reclaimed_ids) {
+            const auto owner_it = state->id_owner.find(id);
+            if (owner_it == state->id_owner.end() || !input_id_set.contains(owner_it->second) ||
+                !state->current_tombstones->contains(id)) {
+                const Status err{StatusCode::internal,
+                                 "merge attempted to reclaim live or foreign id"};
+                state->last_merge_status = err;
+                state->poison_locked(err);
+                state->cv.notify_all();
+                return err;
+            }
+            if (reclaimed_set.insert(id).second) {
+                reclaimed_vec.push_back(id);
+            }
+        }
+
+        std::vector<VecId> surviving_ids;
+        std::uint64_t surviving_live = 0;
+        for (const auto& input : spec.inputs) {
+            const auto seg_it = state->sealed_segments.find(input.id);
+            if (seg_it == state->sealed_segments.end()) {
+                const Status err{StatusCode::internal, "merge input disappeared before commit"};
+                state->last_merge_status = err;
+                state->poison_locked(err);
+                state->cv.notify_all();
+                return err;
+            }
+            for (const VecId id : seg_it->second.physical_ids) {
+                if (!reclaimed_set.contains(id)) {
+                    if (!state->id_owner.contains(id)) {
+                        const Status err{StatusCode::internal,
+                                         "surviving merge id missing from owner map"};
+                        state->last_merge_status = err;
+                        state->poison_locked(err);
+                        state->cv.notify_all();
+                        return err;
+                    }
+                    surviving_ids.push_back(id);
+                    if (!state->current_tombstones->contains(id)) {
+                        ++surviving_live;
+                    }
                 }
             }
         }
-    }
 
-    if (result.empty_replacement && !surviving_ids.empty()) {
-        const Status err{StatusCode::internal,
-                         "empty replacement dropped un-reclaimed physical ids"};
+        if (result.empty_replacement && !surviving_ids.empty()) {
+            const Status err{StatusCode::internal,
+                             "empty replacement dropped un-reclaimed physical ids"};
+            state->last_merge_status = err;
+            state->poison_locked(err);
+            state->cv.notify_all();
+            return err;
+        }
+
+        std::shared_ptr<const TombstoneSnapshot> next_tombstones;
+        if (!reclaimed_vec.empty()) {
+            // Retire once via the mutable owner; TombstoneSnapshot::without() does not update
+            // TombstoneSet and would allow later add() calls to revive retired markers.
+            if (auto retire_status = state->tombstones.retire_batch(reclaimed_vec);
+                !retire_status.ok()) {
+                state->last_merge_status = retire_status;
+                state->poison_locked(retire_status);
+                state->cv.notify_all();
+                return retire_status;
+            }
+            auto next_snap_or = state->tombstones.snapshot();
+            if (!next_snap_or.ok() || !next_snap_or.value()) {
+                const Status err =
+                    !next_snap_or.ok()
+                        ? next_snap_or.status()
+                        : Status{StatusCode::internal, "tombstone set returned null snapshot"};
+                state->last_merge_status = err;
+                state->poison_locked(err);
+                state->cv.notify_all();
+                return err;
+            }
+            next_tombstones = std::move(next_snap_or).value();
+        }
+
+        Status commit_status;
+        if (result.empty_replacement) {
+            commit_status = state->cascade.commit_empty_replacement(spec.job_id);
+        } else {
+            commit_status = state->cascade.commit_job(CommitRequest{
+                spec.job_id, spec.output_id, spec.output_level, surviving_ids.size()});
+        }
+        if (!commit_status.ok()) {
+            state->last_merge_status = commit_status;
+            state->poison_locked(commit_status);
+            state->cv.notify_all();
+            return commit_status;
+        }
+
+        // Publish in-memory state. For non-empty replacements, reuse an existing input node via
+        // extract()/insert() instead of reserve()+emplace() so no new map node is allocated and
+        // size stays <= old size (avoiding rehashing). C++20 does not declare unordered_map::find,
+        // erase(key), or insert(node_type&&) unconditionally noexcept because generic hash/equal
+        // functors can throw; SegmentId/VecId use std::hash/std::equal_to on std::uint64_t, and
+        // the enclosing catch still poisons the core on any unexpected throw.
+        if (result.empty_replacement) {
+            for (const auto& input : spec.inputs) {
+                state->sealed_segments.erase(input.id);
+            }
+            for (const VecId id : reclaimed_vec) {
+                state->id_owner.erase(id);
+            }
+            if (next_tombstones) {
+                state->current_tombstones = std::move(next_tombstones);
+            }
+        } else {
+            const auto first_seg_it = state->sealed_segments.find(spec.inputs.front().id);
+            if (first_seg_it == state->sealed_segments.end()) {
+                const Status err{StatusCode::internal, "merge input disappeared during publish"};
+                state->last_merge_status = err;
+                state->poison_locked(err);
+                state->cv.notify_all();
+                return err;
+            }
+            auto reused_seg_node = state->sealed_segments.extract(first_seg_it);
+            for (std::size_t i = 1; i < spec.inputs.size(); ++i) {
+                state->sealed_segments.erase(spec.inputs[i].id);
+            }
+            for (const VecId id : reclaimed_vec) {
+                state->id_owner.erase(id);
+            }
+            for (const VecId id : surviving_ids) {
+                if (const auto owner_it = state->id_owner.find(id);
+                    owner_it != state->id_owner.end()) {
+                    owner_it->second = spec.output_id;
+                }
+            }
+            SealedSegmentRecord out;
+            out.segment = result.replacement;
+            out.level = spec.output_level;
+            out.live_vectors = surviving_live;
+            out.physical_ids = std::move(surviving_ids);
+            reused_seg_node.key() = spec.output_id;
+            reused_seg_node.mapped() = std::move(out);
+            if (const auto ins = state->sealed_segments.insert(std::move(reused_seg_node));
+                !ins.inserted) {
+                const Status err{StatusCode::internal, "failed to publish replacement segment"};
+                state->last_merge_status = err;
+                state->poison_locked(err);
+                state->cv.notify_all();
+                return err;
+            }
+            if (next_tombstones) {
+                state->current_tombstones = std::move(next_tombstones);
+            }
+        }
+
+        state->last_merge_status = {};
+        state->cv.notify_all();
+        return {};
+    } catch (const std::bad_alloc&) {
+        const Status err{StatusCode::resource_exhausted, "merge oom"};
+        state->last_merge_status = err;
+        state->poison_locked(err);
+        state->cv.notify_all();
+        return err;
+    } catch (...) {
+        const Status err{StatusCode::internal, "merge threw"};
         state->last_merge_status = err;
         state->poison_locked(err);
         state->cv.notify_all();
         return err;
     }
-
-    Status commit_status;
-    if (result.empty_replacement) {
-        commit_status = state->cascade.commit_empty_replacement(spec.job_id);
-    } else {
-        commit_status = state->cascade.commit_job(
-            CommitRequest{spec.job_id, spec.output_id, spec.output_level, surviving_ids.size()});
-    }
-    if (!commit_status.ok()) {
-        state->last_merge_status = commit_status;
-        state->poison_locked(commit_status);
-        state->cv.notify_all();
-        return commit_status;
-    }
-
-    for (const auto& input : spec.inputs) {
-        state->sealed_segments.erase(input.id);
-    }
-
-    bool tombstones_changed = false;
-    for (const VecId id : reclaimed_set) {
-        state->id_owner.erase(id);
-        if (state->tombstone_set.erase(id) > 0) {
-            tombstones_changed = true;
-        }
-    }
-    if (tombstones_changed) {
-        state->current_tombstones = make_tombstone_snapshot(state->tombstone_set);
-    }
-
-    if (!result.empty_replacement) {
-        for (const VecId id : surviving_ids) {
-            state->id_owner[id] = spec.output_id;
-        }
-        SealedSegmentRecord out;
-        out.segment = result.replacement;
-        out.level = spec.output_level;
-        out.live_vectors = surviving_live;
-        out.physical_ids = std::move(surviving_ids);
-        state->sealed_segments.emplace(spec.output_id, std::move(out));
-    }
-
-    state->last_merge_status = {};
-    state->cv.notify_all();
-    return {};
 }
 
 std::size_t CoreLsmIndex::pending_merge_count() const {
