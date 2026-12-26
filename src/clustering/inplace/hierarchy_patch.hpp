@@ -22,6 +22,11 @@ void hierarchy_init(ActiveState& state, PostingId first);
 // Called after split installed children a (reusing the split slot) and b (new posting).
 void hierarchy_on_split(ActiveState& state, PostingId a, PostingId b, Counters& counters);
 
+// Patch a private hierarchy from staged child geometry without copying the posting table.
+void hierarchy_on_split(ActiveState& working, PostingId a, PostingId b,
+                        const std::vector<float>& center_a, const std::vector<float>& center_b,
+                        std::size_t count, Counters& counters);
+
 // Builds a hierarchy over every existing posting by attaching leaves one at a time.
 // Bootstrap for a state loaded in bulk (stand-in for the static team's hierarchy_build).
 void hierarchy_rebuild(ActiveState& state, Counters& counters);

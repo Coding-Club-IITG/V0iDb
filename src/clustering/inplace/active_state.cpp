@@ -44,6 +44,20 @@ ActiveState::ActiveState(const Params& params) : params_(params) {
     overlap_factor_ = one_plus * one_plus;
 }
 
+void ActiveState::reserve_rows(std::size_t capacity) {
+    if (capacity > std::numeric_limits<RowId>::max() || stride_ == 0 ||
+        capacity > vectors_.max_size() / stride_ || capacity > ids_.max_size() ||
+        capacity > rows.max_size() || capacity > scratch_stamp.max_size() ||
+        capacity > scratch_role.max_size()) {
+        throw std::length_error("active segment row capacity out of range");
+    }
+    vectors_.reserve(capacity * stride_);
+    ids_.reserve(capacity);
+    rows.reserve(capacity);
+    scratch_stamp.reserve(capacity);
+    scratch_role.reserve(capacity);
+}
+
 RowId ActiveState::append_vector(std::span<const std::uint8_t> vector, VecId id) {
     // The segment row count must remain below 2^32.
     if (ids_.size() >= std::numeric_limits<RowId>::max()) {
