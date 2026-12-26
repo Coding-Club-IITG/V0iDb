@@ -635,6 +635,19 @@ Status CoreLsmIndex::seal_active_segment() {
     }
 
     if (truncate_safe) {
+        // Persist the conservative truncation boundary BEFORE reclaiming WAL bytes so a
+        // failure during boundary commit never drops WAL history, and a failure during
+        // truncate leaves the boundary conservatively advanced (never falsely claiming
+        // older checkpoints remain restorable).
+        if (state_->hooks.prepare_wal_truncation) {
+            if (auto rec_st = state_->hooks.prepare_wal_truncation(sealed_through_lsn);
+                !rec_st.ok()) {
+                std::lock_guard<std::mutex> lock(state_->mu);
+                state_->poison_locked(rec_st);
+                state_->cv.notify_all();
+                return rec_st;
+            }
+        }
         if (auto truncate_status = state_->wal->truncate(sealed_through_lsn);
             !truncate_status.ok()) {
             // old_id is safely recorded in sealed_segments and cascade, and active_segment
@@ -643,14 +656,6 @@ Status CoreLsmIndex::seal_active_segment() {
             state_->poison_locked(truncate_status);
             state_->cv.notify_all();
             return truncate_status;
-        }
-        if (state_->hooks.on_wal_truncated) {
-            if (auto rec_st = state_->hooks.on_wal_truncated(sealed_through_lsn); !rec_st.ok()) {
-                std::lock_guard<std::mutex> lock(state_->mu);
-                state_->poison_locked(rec_st);
-                state_->cv.notify_all();
-                return rec_st;
-            }
         }
     }
 

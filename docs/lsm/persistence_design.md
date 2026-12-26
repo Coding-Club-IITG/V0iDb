@@ -59,7 +59,7 @@ All multi-byte integers are little-endian encoded via `vdb::binary` (`src/intern
 | 72 | 8 | `config.seed` | Persistent |
 | 80 | 8 | `next_segment_id` | Strictly greater than all live segment IDs |
 | 88 | 8 | `wal_checkpoint_lsn` | Durable WAL LSN reflected in manifest state |
-| 96 | 8 | `wal_truncated_through` | Highest LSN safely truncated from WAL |
+| 96 | 8 | `wal_truncated_through` | Conservative WAL truncation boundary persisted *before* `Wal::truncate()` (history `<=` this LSN may be unavailable even if truncation fails; does not retroactively prove pre-existing WAL files are intact) |
 | 104 | 4 | `segment_count` | Number of sealed segment records |
 | 108 | 4 | `tombstone_blob_size` | Byte length of embedded `V0IDBTMB` record (`>= 28`) |
 | 112 | 4 | `checkpoint_count` | Number of retained checkpoint metadata entries |

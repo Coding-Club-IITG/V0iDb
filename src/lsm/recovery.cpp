@@ -340,7 +340,7 @@ StatusOr<RecoveredIndex> recover_lsm_index(RecoveryOptions options) {
     hooks.on_merge_published = [coordinator](MergeJobId job_id) {
         coordinator->acknowledge_merge_published(job_id);
     };
-    hooks.on_wal_truncated = [coordinator](Lsn through) -> Status {
+    hooks.prepare_wal_truncation = [coordinator](Lsn through) -> Status {
         return coordinator->mark_wal_truncated(through);
     };
 
@@ -426,10 +426,13 @@ StatusOr<CheckpointEntry> create_durable_checkpoint(PersistenceCoordinator& coor
         return ckpt_or.status();
     }
     if (truncate_wal_to_safe_lsn && safe_durable_lsn > 0U) {
-        if (auto st = wal.truncate(safe_durable_lsn); !st.ok()) {
+        // Persist the conservative truncation boundary BEFORE reclaiming WAL bytes so an
+        // uncertain or failed boundary update never truncates history needed by retained
+        // checkpoints, and a subsequent truncate failure keeps older restores rejected.
+        if (auto st = coordinator.mark_wal_truncated(safe_durable_lsn); !st.ok()) {
             return st;
         }
-        if (auto st = coordinator.mark_wal_truncated(safe_durable_lsn); !st.ok()) {
+        if (auto st = wal.truncate(safe_durable_lsn); !st.ok()) {
             return st;
         }
     }

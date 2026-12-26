@@ -760,7 +760,7 @@ TEST_F(RecoveryVacuumTest, ConcurrentSealDuringMergeCommitToPublishWindowPreserv
     hooks.on_merge_published = [coord](MergeJobId job_id) {
         coord->acknowledge_merge_published(job_id);
     };
-    hooks.on_wal_truncated = [coord](Lsn lsn) { return coord->mark_wal_truncated(lsn); };
+    hooks.prepare_wal_truncation = [coord](Lsn lsn) { return coord->mark_wal_truncated(lsn); };
 
     auto index = CoreLsmIndex::create(std::move(deps), std::move(hooks)).value();
 
@@ -925,6 +925,261 @@ TEST_F(RecoveryVacuumTest, UnsafeCheckpointFailedRestoreNonDestructiveAndNewSeal
     EXPECT_FALSE(fs::exists(dir_ / "segments" / "seg_2"));
 
     ASSERT_TRUE(final_rec.index->shutdown(true).ok());
+}
+
+TEST_F(RecoveryVacuumTest, SealTruncationBoundaryPersistedBeforeTruncateAndRejectsOldRestore) {
+    // Subcase 1: Second manifest before_replace fails (1st = seg_2 publish, 2nd = truncation
+    // boundary mark_wal_truncated(4)). No physical wal->truncate(4) may run; WAL records 3 & 4
+    // remain present and latest recovery keeps IDs 1..4.
+    {
+        const fs::path sub_dir = dir_ / "marker_fail_before_replace";
+        Config cfg = make_cfg(/*seal_threshold=*/2);
+        cfg.merge_factor = 4;
+        cfg.max_pending_merges = 4;
+
+        auto wal = std::make_shared<test::FakeWal>();
+        test::ManualExecutor fg(true);
+        test::ManualExecutor bg(true);
+        auto builder = std::make_shared<DiskSegmentBuilder>();
+
+        auto make_ropts = [&]() {
+            RecoveryOptions ropts;
+            ropts.index_dir = sub_dir;
+            ropts.config = cfg;
+            ropts.active_factory = [&](SegmentId id) -> StatusOr<std::shared_ptr<MutableSegment>> {
+                return std::shared_ptr<MutableSegment>(std::make_shared<DiskMutableSegment>(
+                    id, cfg, sub_dir / "segments" / ("seg_" + std::to_string(id))));
+            };
+            ropts.wal = wal;
+            ropts.foreground_pool = &fg;
+            ropts.background_pool = &bg;
+            ropts.segment_builder = builder;
+            return ropts;
+        };
+
+        auto rec = recover_lsm_index(make_ropts()).value();
+        ASSERT_TRUE(rec.index->insert(vec_for(1), 1U, meta_for("v1")).ok());
+        ASSERT_TRUE(rec.index->insert(vec_for(2), 2U, meta_for("v2")).ok()); // Seals seg_1 (LSN 2).
+        auto ckpt1 = create_durable_checkpoint(*rec.coordinator, *wal, *rec.index, false).value();
+        EXPECT_EQ(ckpt1.wal_lsn, 2U);
+
+        // Fail the 2nd before_replace after seg_2 publishes (i.e., mark_wal_truncated(4)).
+        int before_replace_calls = 0;
+        rec.coordinator->set_fault_hook([&](std::string_view stage) -> Status {
+            if (stage == "before_replace") {
+                ++before_replace_calls;
+                if (before_replace_calls == 2) {
+                    return {StatusCode::io_error, "injected boundary before_replace failure"};
+                }
+            }
+            return {};
+        });
+
+        ASSERT_TRUE(rec.index->insert(vec_for(3), 3U, meta_for("v3")).ok());
+        const Status seal2_st = rec.index->insert(vec_for(4), 4U, meta_for("v4"));
+        EXPECT_FALSE(seal2_st.ok());
+        EXPECT_TRUE(rec.index->is_poisoned());
+        EXPECT_EQ(before_replace_calls, 2);
+        EXPECT_EQ(wal->truncated_through(), 2U);
+        EXPECT_EQ(rec.coordinator->manifest_snapshot().wal_truncated_through, 2U);
+        rec.coordinator->set_fault_hook({});
+        ASSERT_TRUE(rec.index->shutdown(true).ok());
+
+        // WAL entries 3 and 4 remain replayable past ckpt1.wal_lsn.
+        auto replay = wal->replay(ckpt1.wal_lsn).value();
+        std::vector<VecId> replay_ids;
+        while (true) {
+            auto next = replay->next().value();
+            if (!next.has_value()) {
+                break;
+            }
+            replay_ids.push_back(next->id);
+        }
+        EXPECT_EQ(replay_ids, (std::vector<VecId>{3U, 4U}));
+
+        // Latest durable state retains all four vectors.
+        auto latest = recover_lsm_index(make_ropts()).value();
+        for (VecId id = 1; id <= 4; ++id) {
+            EXPECT_EQ(latest.index->metadata_copy(id).value(), meta_for("v" + std::to_string(id)));
+        }
+        ASSERT_TRUE(latest.index->shutdown(true).ok());
+    }
+
+    // Subcase 2: wal->truncate(4) fails AFTER conservative boundary wal_truncated_through=4 is
+    // durably written. Latest recovery keeps IDs 1..4; historical ckpt1 (LSN 2) is rejected.
+    {
+        const fs::path sub_dir = dir_ / "truncate_fail_after_marker";
+        Config cfg = make_cfg(/*seal_threshold=*/2);
+        cfg.merge_factor = 4;
+        cfg.max_pending_merges = 4;
+
+        auto wal = std::make_shared<test::FakeWal>();
+        test::ManualExecutor fg(true);
+        test::ManualExecutor bg(true);
+        auto builder = std::make_shared<DiskSegmentBuilder>();
+
+        auto make_ropts = [&]() {
+            RecoveryOptions ropts;
+            ropts.index_dir = sub_dir;
+            ropts.config = cfg;
+            ropts.active_factory = [&](SegmentId id) -> StatusOr<std::shared_ptr<MutableSegment>> {
+                return std::shared_ptr<MutableSegment>(std::make_shared<DiskMutableSegment>(
+                    id, cfg, sub_dir / "segments" / ("seg_" + std::to_string(id))));
+            };
+            ropts.wal = wal;
+            ropts.foreground_pool = &fg;
+            ropts.background_pool = &bg;
+            ropts.segment_builder = builder;
+            return ropts;
+        };
+
+        auto rec = recover_lsm_index(make_ropts()).value();
+        ASSERT_TRUE(rec.index->insert(vec_for(1), 1U, meta_for("v1")).ok());
+        ASSERT_TRUE(rec.index->insert(vec_for(2), 2U, meta_for("v2")).ok());
+        auto ckpt1 = create_durable_checkpoint(*rec.coordinator, *wal, *rec.index, false).value();
+
+        ASSERT_TRUE(rec.index->insert(vec_for(3), 3U, meta_for("v3")).ok());
+        wal->fail_next_truncate();
+        const Status seal2_st = rec.index->insert(vec_for(4), 4U, meta_for("v4"));
+        EXPECT_FALSE(seal2_st.ok());
+        EXPECT_TRUE(rec.index->is_poisoned());
+        EXPECT_EQ(rec.coordinator->manifest_snapshot().wal_truncated_through, 4U);
+        ASSERT_TRUE(rec.index->shutdown(true).ok());
+
+        // Incompatible historical restore must be rejected without modifying MANIFEST.
+        const auto raw_before = read_file_bytes(sub_dir / "MANIFEST").value();
+        RecoveryOptions hist_opts = make_ropts();
+        hist_opts.restore_checkpoint_id = ckpt1.checkpoint_id;
+        auto hist_res = recover_lsm_index(std::move(hist_opts));
+        EXPECT_FALSE(hist_res.ok());
+        EXPECT_EQ(hist_res.status().code(), StatusCode::failed_precondition);
+        EXPECT_EQ(read_file_bytes(sub_dir / "MANIFEST").value(), raw_before);
+
+        // Latest state still recovers IDs 1..4 cleanly.
+        auto latest = recover_lsm_index(make_ropts()).value();
+        EXPECT_EQ(latest.loaded_manifest.wal_truncated_through, 4U);
+        for (VecId id = 1; id <= 4; ++id) {
+            EXPECT_EQ(latest.index->metadata_copy(id).value(), meta_for("v" + std::to_string(id)));
+        }
+        ASSERT_TRUE(latest.index->shutdown(true).ok());
+    }
+}
+
+TEST_F(RecoveryVacuumTest, CreateDurableCheckpointOrdersTruncationBoundaryBeforeWalTruncate) {
+    class OrderCheckingWal final : public Wal {
+      public:
+        explicit OrderCheckingWal(std::shared_ptr<test::FakeWal> inner)
+            : inner_(std::move(inner)) {}
+
+        StatusOr<Lsn> append(const WalRecordView& record) override {
+            return inner_->append(record);
+        }
+        Status flush(Lsn through) override { return inner_->flush(through); }
+        StatusOr<std::unique_ptr<WalReplay>> replay(Lsn after) const override {
+            return inner_->replay(after);
+        }
+        Status truncate(Lsn through) override {
+            ++truncate_calls_;
+            if (on_truncate_) {
+                on_truncate_(through);
+            }
+            return inner_->truncate(through);
+        }
+
+        void set_on_truncate(std::function<void(Lsn)> cb) { on_truncate_ = std::move(cb); }
+        std::size_t truncate_calls() const { return truncate_calls_; }
+        Lsn truncated_through() const { return inner_->truncated_through(); }
+        void fail_next_truncate() { inner_->fail_next_truncate(); }
+
+      private:
+        std::shared_ptr<test::FakeWal> inner_;
+        std::function<void(Lsn)> on_truncate_;
+        std::size_t truncate_calls_ = 0;
+    };
+
+    Config cfg = make_cfg(/*seal_threshold=*/2);
+    cfg.merge_factor = 4;
+    auto raw_wal = std::make_shared<test::FakeWal>();
+    for (VecId id = 1; id <= 10; ++id) {
+        WalRecordView rec;
+        rec.operation = WalOperation::insert;
+        rec.id = id;
+        const auto v = vec_for(id);
+        rec.vector = v;
+        ASSERT_TRUE(raw_wal->append(rec).ok());
+    }
+    auto wal = std::make_shared<OrderCheckingWal>(raw_wal);
+    PersistenceCoordinatorOptions coord_opts;
+    coord_opts.index_dir = dir_;
+    coord_opts.config = cfg;
+    coord_opts.require_on_disk_segments = false;
+    auto coord = PersistenceCoordinator::create(std::move(coord_opts)).value();
+
+    auto seg1 = std::make_shared<test::FakeImmutableSegment>(1U, cfg.dimension, 32U,
+                                                             std::vector<test::StoredRow>{});
+    ASSERT_TRUE(coord->commit_seal(SealCommit{1U, seg1, 10U, 0U, nullptr}, "segments/seg_1").ok());
+
+    // 1. Cutoff beyond durable LSN is rejected without truncating WAL.
+    EXPECT_EQ(create_durable_checkpoint(*coord, *wal, 11U, true).status().code(),
+              StatusCode::failed_precondition);
+    EXPECT_EQ(wal->truncate_calls(), 0U);
+
+    // 2. before_replace failure during mark_wal_truncated prevents wal.truncate().
+    int before_calls = 0;
+    coord->set_fault_hook([&](std::string_view stage) -> Status {
+        if (stage == "before_replace") {
+            ++before_calls;
+            if (before_calls == 2) {
+                return {StatusCode::io_error, "marker before_replace failure"};
+            }
+        }
+        return {};
+    });
+    EXPECT_EQ(create_durable_checkpoint(*coord, *wal, 6U, true).status().code(),
+              StatusCode::io_error);
+    EXPECT_EQ(wal->truncate_calls(), 0U);
+    EXPECT_EQ(coord->manifest_snapshot().wal_truncated_through, 0U);
+    EXPECT_FALSE(coord->is_poisoned());
+    coord->set_fault_hook({});
+
+    // 3. Successful truncate observes durable wal_truncated_through >= through before truncate.
+    Lsn observed_marker_on_truncate = 0;
+    wal->set_on_truncate([&](Lsn through) {
+        (void)through;
+        observed_marker_on_truncate = coord->manifest_snapshot().wal_truncated_through;
+    });
+    auto ok_ckpt = create_durable_checkpoint(*coord, *wal, 6U, true);
+    ASSERT_TRUE(ok_ckpt.ok()) << ok_ckpt.status().message();
+    EXPECT_EQ(observed_marker_on_truncate, 6U);
+    EXPECT_EQ(wal->truncated_through(), 6U);
+    EXPECT_EQ(wal->truncate_calls(), 1U);
+
+    // 4. Truncate failure after marker commit keeps conservative wal_truncated_through = 8.
+    wal->fail_next_truncate();
+    EXPECT_EQ(create_durable_checkpoint(*coord, *wal, 8U, true).status().code(),
+              StatusCode::io_error);
+    EXPECT_EQ(coord->manifest_snapshot().wal_truncated_through, 8U);
+    EXPECT_EQ(wal->truncated_through(), 6U);
+
+    // 5. after_replace failure during mark_wal_truncated poisons coordinator without truncating.
+    const std::size_t calls_before_after_replace = wal->truncate_calls();
+    int after_calls = 0;
+    coord->set_fault_hook([&](std::string_view stage) -> Status {
+        if (stage == "after_replace") {
+            ++after_calls;
+            if (after_calls == 2) {
+                return {StatusCode::io_error, "marker after_replace failure"};
+            }
+        }
+        return {};
+    });
+    EXPECT_EQ(create_durable_checkpoint(*coord, *wal, 10U, true).status().code(),
+              StatusCode::io_error);
+    EXPECT_EQ(after_calls, 2);
+    EXPECT_TRUE(coord->is_poisoned());
+    EXPECT_EQ(coord->manifest_snapshot().wal_truncated_through, 10U);
+    EXPECT_EQ(wal->truncate_calls(), calls_before_after_replace);
+    coord->set_fault_hook({});
 }
 
 } // namespace
