@@ -1317,10 +1317,14 @@ TEST_F(RecoveryVacuumTest, ReplayAcrossMultipleSealsAndActiveTailSupportsSubsequ
                 std::fill(vec_buf_.begin(), vec_buf_.end(), std::uint8_t{0xAA});
                 std::fill(meta_buf_.begin(), meta_buf_.end(), std::byte{0xBB});
                 auto n_or = inner_->next();
-                if (!n_or.ok() || !n_or.value().has_value()) {
-                    return n_or;
+                if (!n_or.ok()) {
+                    return n_or.status();
                 }
-                const WalRecordView& src = *n_or.value();
+                const auto& record = n_or.value();
+                if (!record.has_value()) {
+                    return std::optional<WalRecordView>{};
+                }
+                const WalRecordView& src = *record;
                 vec_buf_.assign(src.vector.begin(), src.vector.end());
                 meta_buf_.assign(src.metadata.begin(), src.metadata.end());
                 return std::optional<WalRecordView>{
