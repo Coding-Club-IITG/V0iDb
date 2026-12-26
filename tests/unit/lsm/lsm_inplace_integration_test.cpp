@@ -129,14 +129,21 @@ class LsmInplaceIntegrationTest : public testing::Test {
         fs::remove_all(dir_, ec);
     }
 
-    static Config make_cfg(std::uint64_t seal_threshold, std::uint32_t merge_factor = 2) {
+    static constexpr std::uint32_t kDim = 8;
+
+    struct CfgParams {
+        std::uint64_t seal_threshold;
+        std::uint32_t merge_factor = 2;
+    };
+
+    static Config make_cfg(const CfgParams& p) {
         Config cfg;
-        cfg.dimension = 8;
-        cfg.seal_threshold = seal_threshold;
+        cfg.dimension = kDim;
+        cfg.seal_threshold = p.seal_threshold;
         cfg.durability = Durability::sync_on_write;
         cfg.backpressure = Backpressure::reject_inserts;
         cfg.branching_factor = 4;
-        cfg.merge_factor = merge_factor;
+        cfg.merge_factor = p.merge_factor;
         cfg.foreground_threads = 1;
         cfg.background_threads = 1;
         cfg.max_pending_merges = 4;
@@ -145,9 +152,9 @@ class LsmInplaceIntegrationTest : public testing::Test {
         return cfg;
     }
 
-    static std::vector<std::uint8_t> vec_for(VecId id, std::uint32_t dim = 8) {
-        std::vector<std::uint8_t> out(dim);
-        for (std::uint32_t i = 0; i < dim; ++i) {
+    static std::vector<std::uint8_t> vec_for(VecId id) {
+        std::vector<std::uint8_t> out(kDim);
+        for (std::uint32_t i = 0; i < kDim; ++i) {
             out[i] = static_cast<std::uint8_t>((id * 7U + i) & 0xFFU);
         }
         return out;
@@ -186,7 +193,7 @@ class LsmInplaceIntegrationTest : public testing::Test {
 };
 
 TEST_F(LsmInplaceIntegrationTest, RealInplaceActiveSealQueryDeleteMergeAndReopenOnDisk) {
-    const Config cfg = make_cfg(/*seal_threshold=*/4, /*merge_factor=*/2);
+    const Config cfg = make_cfg({.seal_threshold = 4, .merge_factor = 2});
     auto wal = std::make_shared<test::FakeWal>();
     test::ManualExecutor fg(true);
     test::ManualExecutor bg(true);
@@ -240,6 +247,7 @@ TEST_F(LsmInplaceIntegrationTest, RealInplaceActiveSealQueryDeleteMergeAndReopen
             batch_ids.push_back(id);
             batch_meta_storage.push_back(meta_for("b" + std::to_string(id)));
         }
+        batch_metas.reserve(batch_meta_storage.size());
         for (const auto& m : batch_meta_storage) {
             batch_metas.push_back(m);
         }
@@ -298,7 +306,7 @@ TEST_F(LsmInplaceIntegrationTest, RealInplaceActiveSealQueryDeleteMergeAndReopen
 }
 
 TEST_F(LsmInplaceIntegrationTest, TransactionalReplayWithRealInplacePersistHandlesFailure) {
-    const Config cfg = make_cfg(/*seal_threshold=*/2, /*merge_factor=*/4);
+    const Config cfg = make_cfg({.seal_threshold = 2, .merge_factor = 4});
     auto wal = std::make_shared<test::FakeWal>();
     test::ManualExecutor fg(true);
     test::ManualExecutor bg(true);

@@ -362,9 +362,13 @@ StatusOr<RecoveredIndex> recover_lsm_index(RecoveryOptions options) {
             if (!armed) {
                 return;
             }
-            std::error_code ec;
-            for (const auto& p : paths) {
-                std::filesystem::remove_all(p, ec);
+            try {
+                std::error_code ec;
+                for (const auto& p : paths) {
+                    std::filesystem::remove_all(p, ec);
+                }
+            } catch (...) { // NOLINT(bugprone-empty-catch)
+                // Unwinding cleanup must not throw.
             }
         }
     } staged_cleanup;

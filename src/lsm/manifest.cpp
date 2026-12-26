@@ -826,8 +826,12 @@ StatusOr<std::vector<std::byte>> read_file_bytes(const std::filesystem::path& pa
 
 PersistenceCoordinator::RetirementToken::~RetirementToken() {
     if (armed.load(std::memory_order_acquire) && !dir.empty()) {
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
+        try {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        } catch (...) { // NOLINT(bugprone-empty-catch)
+            // Destructor cleanup must not throw.
+        }
     }
 }
 
