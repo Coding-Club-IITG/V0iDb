@@ -2,6 +2,7 @@
 
 #include "internals/binary_encoding.hpp"
 #include "internals/platform/platform.h"
+#include "internals/segment_store.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,11 +18,23 @@ namespace {
 
 constexpr std::array<char, 8> kManifestMagic = {'V', '0', 'I', 'D', 'L', 'M', 'N', 'F'};
 constexpr std::uint32_t kManifestVersion = 1U;
-constexpr std::uint32_t kHeaderSize = 120U;
+constexpr std::uint32_t kHeaderSize = 128U;
 constexpr std::size_t kChecksumSize = 4U;
 constexpr std::size_t kMinimumRecordSize = kHeaderSize + kChecksumSize;
 constexpr std::size_t kMaxRelativePathBytes = 4096U;
-constexpr std::size_t kMaxRecentRetirements = 1024U;
+constexpr std::size_t kMaxRecentRetirements = 4096U;
+
+class ManifestFileAccess final : public vdb::segment_io::FileAccess {
+  public:
+    StatusOr<std::unique_ptr<WritableFile>>
+    create_new(const std::filesystem::path& path) override {
+        return WritableFile::create_new(path);
+    }
+    StatusOr<std::unique_ptr<MappedFile>>
+    open_readonly(const std::filesystem::path& path) override {
+        return MappedFile::open_readonly(path);
+    }
+};
 
 Status corrupt(const std::string& message) {
     return {StatusCode::corrupt_data, message};
@@ -157,18 +170,46 @@ class ByteReader {
     std::size_t pos_ = 0;
 };
 
+// Guard wrapper keeping a RetirementToken alive across the entire SegmentRead
+// lifetime. Declaration order matters: token_ MUST precede inner_ so C++ destroys
+// inner_ (releasing mapped files/locks) BEFORE ~RetirementToken() removes dir.
+class TrackedSegmentRead final : public SegmentRead {
+  public:
+    TrackedSegmentRead(std::unique_ptr<SegmentRead> inner, std::shared_ptr<void> token)
+        : token_(std::move(token)), inner_(std::move(inner)) {}
+
+    const VectorStore& vectors() const noexcept override { return inner_->vectors(); }
+    const MetadataStore& metadata() const noexcept override { return inner_->metadata(); }
+    routing::HierarchyView hierarchy() const noexcept override { return inner_->hierarchy(); }
+    std::size_t posting_count() const noexcept override { return inner_->posting_count(); }
+    StatusOr<PostingView> posting(PostingId id) const override { return inner_->posting(id); }
+
+  private:
+    std::shared_ptr<void> token_;
+    std::unique_ptr<SegmentRead> inner_;
+};
+
 // Lifetime wrapper delegating all Segment operations while holding a RetirementToken.
+// token_ precedes inner_ so inner_ is destroyed before ~RetirementToken() deletes files.
 class TrackedSegment final : public Segment {
   public:
     TrackedSegment(std::shared_ptr<const Segment> inner, std::shared_ptr<void> token)
-        : inner_(std::move(inner)), token_(std::move(token)) {}
+        : token_(std::move(token)), inner_(std::move(inner)) {}
 
     SegmentId id() const noexcept override { return inner_->id(); }
-    StatusOr<std::unique_ptr<SegmentRead>> read() const override { return inner_->read(); }
+
+    StatusOr<std::unique_ptr<SegmentRead>> read() const override {
+        auto guard_or = inner_->read();
+        if (!guard_or.ok()) {
+            return guard_or.status();
+        }
+        return std::unique_ptr<SegmentRead>(
+            new TrackedSegmentRead(std::move(guard_or).value(), token_));
+    }
 
   private:
-    std::shared_ptr<const Segment> inner_;
     std::shared_ptr<void> token_;
+    std::shared_ptr<const Segment> inner_;
 };
 
 std::uint8_t encode_durability(Durability d) noexcept {
@@ -237,6 +278,17 @@ Status validate_manifest_semantics(const GlobalManifest& m, bool strict_decode) 
     for (const auto& obs : m.pending_obsolete_dirs) {
         if (auto path_st = validate_relative_path(obs); !path_st.ok()) {
             return status_err(path_st.message());
+        }
+    }
+
+    std::unordered_set<VecId> seen_reclaimed;
+    seen_reclaimed.reserve(m.reclaimed_watermarks.size());
+    for (const auto& wm : m.reclaimed_watermarks) {
+        if (wm.wal_lsn == 0U) {
+            return status_err("reclaimed watermark wal_lsn must be positive");
+        }
+        if (!seen_reclaimed.insert(wm.id).second) {
+            return status_err("duplicate reclaimed watermark id in manifest");
         }
     }
 
@@ -313,7 +365,8 @@ StatusOr<std::vector<std::byte>> encode_global_manifest(const GlobalManifest& ma
     if (manifest.segments.size() > std::numeric_limits<std::uint32_t>::max() ||
         manifest.tombstone_blob.size() > std::numeric_limits<std::uint32_t>::max() ||
         manifest.checkpoints.size() > std::numeric_limits<std::uint32_t>::max() ||
-        manifest.pending_obsolete_dirs.size() > std::numeric_limits<std::uint32_t>::max()) {
+        manifest.pending_obsolete_dirs.size() > std::numeric_limits<std::uint32_t>::max() ||
+        manifest.reclaimed_watermarks.size() > std::numeric_limits<std::uint32_t>::max()) {
         return invalid("manifest section count exceeds u32");
     }
 
@@ -390,6 +443,13 @@ StatusOr<std::vector<std::byte>> encode_global_manifest(const GlobalManifest& ma
             !st.ok()) {
             return st;
         }
+        if (auto st = w.push_u32(static_cast<std::uint32_t>(manifest.reclaimed_watermarks.size()));
+            !st.ok()) {
+            return st;
+        }
+        if (auto st = w.push_u32(0U); !st.ok()) {
+            return st;
+        }
 
         // Canonicalize segment order by id for deterministic manifest output.
         std::vector<GlobalSegmentEntry> sorted_segments = manifest.segments;
@@ -434,6 +494,20 @@ StatusOr<std::vector<std::byte>> encode_global_manifest(const GlobalManifest& ma
 
         for (const auto& obs : manifest.pending_obsolete_dirs) {
             if (auto st = w.push_string(obs); !st.ok()) {
+                return st;
+            }
+        }
+
+        std::vector<ReclaimedWatermark> sorted_reclaimed = manifest.reclaimed_watermarks;
+        std::sort(sorted_reclaimed.begin(), sorted_reclaimed.end(),
+                  [](const ReclaimedWatermark& a, const ReclaimedWatermark& b) {
+                      return a.id < b.id;
+                  });
+        for (const auto& wm : sorted_reclaimed) {
+            if (auto st = w.push_u64(wm.id); !st.ok()) {
+                return st;
+            }
+            if (auto st = w.push_u64(wm.wal_lsn); !st.ok()) {
                 return st;
             }
         }
@@ -512,15 +586,19 @@ StatusOr<GlobalManifest> decode_global_manifest(Blob bytes) {
         auto tomb_len_or = r.read_u32();
         auto ckpt_cnt_or = r.read_u32();
         auto obs_cnt_or = r.read_u32();
+        auto reclaim_cnt_or = r.read_u32();
+        auto hdr_pad_or = r.read_u32();
 
         if (!gen_or.ok() || !dim_or.ok() || !seal_or.ok() || !dur_or.ok() || !bp_or.ok() ||
             !f0_or.ok() || !f1_or.ok() || !branch_or.ok() || !merge_or.ok() || !fg_or.ok() ||
             !bg_or.ok() || !pending_or.ok() || !pad_or.ok() || !cap_or.ok() || !seed_or.ok() ||
             !next_id_or.ok() || !ckpt_lsn_or.ok() || !trunc_lsn_or.ok() || !seg_cnt_or.ok() ||
-            !tomb_len_or.ok() || !ckpt_cnt_or.ok() || !obs_cnt_or.ok()) {
+            !tomb_len_or.ok() || !ckpt_cnt_or.ok() || !obs_cnt_or.ok() || !reclaim_cnt_or.ok() ||
+            !hdr_pad_or.ok()) {
             return corrupt("truncated global manifest header");
         }
-        if (f0_or.value() != 0U || f1_or.value() != 0U || pad_or.value() != 0U) {
+        if (f0_or.value() != 0U || f1_or.value() != 0U || pad_or.value() != 0U ||
+            hdr_pad_or.value() != 0U) {
             return corrupt("non-zero reserved manifest header field");
         }
 
@@ -618,6 +696,23 @@ StatusOr<GlobalManifest> decode_global_manifest(Blob bytes) {
             m.pending_obsolete_dirs.push_back(std::move(obs_or).value());
         }
 
+        const std::size_t reclaim_count = reclaim_cnt_or.value();
+        if (reclaim_count > r.remaining() / 16U) {
+            return corrupt("reclaimed watermark count exceeds remaining manifest bytes");
+        }
+        m.reclaimed_watermarks.reserve(reclaim_count);
+        for (std::size_t i = 0; i < reclaim_count; ++i) {
+            auto id_or = r.read_u64();
+            auto lsn_or = r.read_u64();
+            if (!id_or.ok() || !lsn_or.ok()) {
+                return corrupt("truncated reclaimed watermark in global manifest");
+            }
+            m.reclaimed_watermarks.push_back(ReclaimedWatermark{
+                .id = id_or.value(),
+                .wal_lsn = lsn_or.value(),
+            });
+        }
+
         if (r.remaining() != 0U) {
             return corrupt("unexpected trailing bytes in global manifest");
         }
@@ -631,12 +726,13 @@ StatusOr<GlobalManifest> decode_global_manifest(Blob bytes) {
     }
 }
 
-Status write_file_atomic_durable(const std::filesystem::path& target, Blob bytes,
-                                 const ManifestFaultHook& fault_hook) {
+DurableWriteResult write_file_atomic_durable_with_outcome(const std::filesystem::path& target,
+                                                          Blob bytes,
+                                                          const ManifestFaultHook& fault_hook) {
     namespace platform = vdb::internals::platform;
     if (fault_hook) {
         if (auto st = fault_hook("before_write"); !st.ok()) {
-            return st;
+            return {st, DurableWritePhase::not_started_or_before_replace};
         }
     }
 
@@ -645,14 +741,16 @@ Status write_file_atomic_durable(const std::filesystem::path& target, Blob bytes
     if (!parent.empty()) {
         std::filesystem::create_directories(parent, ec);
         if (ec) {
-            return {StatusCode::io_error, "failed to create manifest directory: " + ec.message()};
+            return {Status{StatusCode::io_error,
+                           "failed to create manifest directory: " + ec.message()},
+                    DurableWritePhase::not_started_or_before_replace};
         }
     }
 
     const std::filesystem::path tmp = platform::staging_path_for(target);
     auto wf_or = platform::WritableFile::create_exclusive(tmp);
     if (!wf_or.ok()) {
-        return wf_or.status();
+        return {wf_or.status(), DurableWritePhase::not_started_or_before_replace};
     }
     auto cleanup_tmp = [&tmp]() {
         std::error_code remove_ec;
@@ -665,42 +763,47 @@ Status write_file_atomic_durable(const std::filesystem::path& target, Blob bytes
     if (auto st = wf.append(raw); !st.ok()) {
         (void)wf.close();
         cleanup_tmp();
-        return st;
+        return {st, DurableWritePhase::not_started_or_before_replace};
     }
     if (auto st = wf.flush(); !st.ok()) {
         (void)wf.close();
         cleanup_tmp();
-        return st;
+        return {st, DurableWritePhase::not_started_or_before_replace};
     }
     if (auto st = wf.close(); !st.ok()) {
         cleanup_tmp();
-        return st;
+        return {st, DurableWritePhase::not_started_or_before_replace};
     }
 
     if (fault_hook) {
         if (auto st = fault_hook("before_replace"); !st.ok()) {
             cleanup_tmp();
-            return st;
+            return {st, DurableWritePhase::not_started_or_before_replace};
         }
     }
 
     if (auto st = platform::atomic_replace(tmp, target); !st.ok()) {
         cleanup_tmp();
-        return st;
+        return {st, DurableWritePhase::not_started_or_before_replace};
     }
 
     if (!parent.empty()) {
         if (auto st = platform::sync_directory(parent); !st.ok()) {
-            return st;
+            return {st, DurableWritePhase::replaced_on_disk};
         }
     }
 
     if (fault_hook) {
         if (auto st = fault_hook("after_replace"); !st.ok()) {
-            return st;
+            return {st, DurableWritePhase::replaced_on_disk};
         }
     }
-    return {};
+    return {Status{}, DurableWritePhase::replaced_on_disk};
+}
+
+Status write_file_atomic_durable(const std::filesystem::path& target, Blob bytes,
+                                 const ManifestFaultHook& fault_hook) {
+    return write_file_atomic_durable_with_outcome(target, bytes, fault_hook).status;
 }
 
 StatusOr<std::vector<std::byte>> read_file_bytes(const std::filesystem::path& path) {
@@ -731,12 +834,15 @@ PersistenceCoordinator::RetirementToken::~RetirementToken() {
     }
 }
 
-PersistenceCoordinator::PersistenceCoordinator(std::filesystem::path index_dir,
-                                               GlobalManifest manifest,
-                                               std::unique_ptr<TombstoneSet> tombstones,
-                                               std::size_t max_retained_checkpoints)
+PersistenceCoordinator::PersistenceCoordinator(
+    std::filesystem::path index_dir, GlobalManifest manifest,
+    std::unique_ptr<TombstoneSet> tombstones, std::size_t max_retained_checkpoints,
+    bool require_on_disk_segments,
+    std::unordered_map<std::uint64_t, std::vector<std::string>> checkpoint_segment_dirs)
     : index_dir_(std::move(index_dir)), max_retained_checkpoints_(max_retained_checkpoints),
-      manifest_(std::move(manifest)), durable_tombstones_(std::move(tombstones)) {
+      require_on_disk_segments_(require_on_disk_segments), manifest_(std::move(manifest)),
+      durable_tombstones_(std::move(tombstones)),
+      checkpoint_segment_dirs_(std::move(checkpoint_segment_dirs)) {
     std::uint64_t max_ckpt = 0;
     for (const auto& c : manifest_.checkpoints) {
         max_ckpt = std::max(max_ckpt, c.checkpoint_id);
@@ -823,9 +929,28 @@ PersistenceCoordinator::create(PersistenceCoordinatorOptions options) {
         need_initial_write = true;
     }
 
+    std::unordered_map<std::uint64_t, std::vector<std::string>> ckpt_dirs;
+    for (const auto& ckpt : manifest.checkpoints) {
+        auto ckpt_bytes_or = read_file_bytes(options.index_dir / ckpt.relative_path);
+        if (!ckpt_bytes_or.ok()) {
+            continue;
+        }
+        auto ckpt_decoded_or = decode_global_manifest(ckpt_bytes_or.value());
+        if (!ckpt_decoded_or.ok()) {
+            continue;
+        }
+        std::vector<std::string> dirs;
+        dirs.reserve(ckpt_decoded_or.value().segments.size());
+        for (const auto& s : ckpt_decoded_or.value().segments) {
+            dirs.push_back(s.relative_dir);
+        }
+        ckpt_dirs.emplace(ckpt.checkpoint_id, std::move(dirs));
+    }
+
     auto coordinator = std::shared_ptr<PersistenceCoordinator>(new PersistenceCoordinator(
         std::move(options.index_dir), std::move(manifest), std::move(tombstones),
-        std::max<std::size_t>(1U, options.max_retained_checkpoints)));
+        std::max<std::size_t>(1U, options.max_retained_checkpoints),
+        options.require_on_disk_segments, std::move(ckpt_dirs)));
 
     if (need_initial_write) {
         auto bytes_or = encode_global_manifest(coordinator->manifest_);
@@ -857,9 +982,18 @@ std::string PersistenceCoordinator::segment_relative_dir(SegmentId id) const {
     return "segments/seg_" + std::to_string(id);
 }
 
+bool PersistenceCoordinator::require_on_disk_segments() const noexcept {
+    return require_on_disk_segments_;
+}
+
+bool PersistenceCoordinator::is_poisoned() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return persistence_poisoned_;
+}
+
 SealToken PersistenceCoordinator::begin_seal() const {
     std::lock_guard<std::mutex> lock(mu_);
-    return SealToken{manifest_.generation};
+    return SealToken{retirement_fence_epoch_};
 }
 
 Status PersistenceCoordinator::commit_seal(const SealCommit& commit, std::string relative_dir,
@@ -872,15 +1006,43 @@ Status PersistenceCoordinator::commit_seal(const SealCommit& commit, std::string
     }
 
     std::lock_guard<std::mutex> lock(mu_);
-    const std::uint64_t seal_baseline_gen =
-        token.has_value() ? token->generation_at_start : manifest_.generation;
+    if (persistence_poisoned_) {
+        return persistence_poison_status_;
+    }
 
-    // Filter out IDs already retired by merges that committed after seal began so a stale
-    // SealCommit::tombstones snapshot never resurrects tombstones retired in the meantime.
-    std::unordered_set<VecId> recently_retired;
+    if (require_on_disk_segments_) {
+        if (!commit.segment || commit.segment->id() != commit.segment_id) {
+            return invalid("production commit_seal requires non-null matching segment handle");
+        }
+        const std::filesystem::path seg_dir = index_dir_ / relative_dir;
+        std::error_code ec;
+        if (!std::filesystem::exists(seg_dir / "manifest.json", ec)) {
+            return {StatusCode::not_found,
+                    "sealed segment directory missing on-disk manifest before publication"};
+        }
+        ManifestFileAccess files;
+        if (auto st = vdb::segment_io::verify_segment_files(seg_dir, files); !st.ok()) {
+            return st;
+        }
+        if (auto st = vdb::internals::platform::sync_directory(seg_dir); !st.ok()) {
+            return st;
+        }
+    }
+
+    const std::uint64_t seal_baseline_epoch =
+        token.has_value() ? token->generation_at_start : retirement_fence_epoch_;
+
+    // Filter out IDs already retired by either:
+    // 1. Committed merges still awaiting CoreLsmIndex::apply_merge_result publication, or
+    // 2. Previously published merges whose publication epoch exceeded seal's baseline epoch.
+    std::unordered_set<VecId> retired_filter;
+    for (const auto& [job_id, ids] : pending_publication_retirements_) {
+        (void)job_id;
+        retired_filter.insert(ids.begin(), ids.end());
+    }
     for (const auto& rec : recent_retirements_) {
-        if (rec.generation > seal_baseline_gen) {
-            recently_retired.insert(rec.reclaimed_ids.begin(), rec.reclaimed_ids.end());
+        if (rec.fence_epoch > seal_baseline_epoch) {
+            retired_filter.insert(rec.reclaimed_ids.begin(), rec.reclaimed_ids.end());
         }
     }
 
@@ -894,7 +1056,7 @@ Status PersistenceCoordinator::commit_seal(const SealCommit& commit, std::string
                 return vec_or.status();
             }
             for (const VecId id : vec_or.value()) {
-                if (!recently_retired.contains(id)) {
+                if (!retired_filter.contains(id)) {
                     to_add.push_back(id);
                 }
             }
@@ -925,6 +1087,9 @@ Status PersistenceCoordinator::commit_seal(const SealCommit& commit, std::string
     next.next_segment_id = std::max(next.next_segment_id, commit.segment_id + 1U);
     next.wal_checkpoint_lsn = std::max(next.wal_checkpoint_lsn, commit.sealed_through_lsn);
     next.tombstone_blob = std::move(next_tombstone_blob);
+    std::erase_if(next.reclaimed_watermarks, [&](const ReclaimedWatermark& wm) {
+        return wm.wal_lsn <= next.wal_checkpoint_lsn;
+    });
     prune_deleted_obsolete_dirs_locked(next);
 
     const std::uint64_t total_vecs = commit.segment
@@ -948,8 +1113,12 @@ Status PersistenceCoordinator::commit_seal(const SealCommit& commit, std::string
         .relative_dir = std::move(relative_dir),
     });
 
-    if (auto st = persist_manifest_locked(next, fault_hook_); !st.ok()) {
-        return st;
+    const DurableWriteResult write_res = persist_manifest_locked(next, fault_hook_);
+    if (!write_res.status.ok()) {
+        if (write_res.replaced_on_disk()) {
+            latch_post_replace_poison_locked(write_res.status, next);
+        }
+        return write_res.status;
     }
     if (candidate_tombstones) {
         durable_tombstones_ = std::move(candidate_tombstones);
@@ -958,42 +1127,72 @@ Status PersistenceCoordinator::commit_seal(const SealCommit& commit, std::string
     return {};
 }
 
-Status PersistenceCoordinator::commit_merge(const MergePublishRequest& request) {
+MergeCommitResult
+PersistenceCoordinator::commit_merge_with_outcome(const MergePublishRequest& request) {
     if (request.retired_input_ids.empty()) {
-        return invalid("merge publish requires at least one retired input segment");
+        return {invalid("merge publish requires at least one retired input segment"),
+                MergeOutcomeState::failed_before_commit};
     }
 
     std::lock_guard<std::mutex> lock(mu_);
+    if (persistence_poisoned_) {
+        return {persistence_poison_status_, MergeOutcomeState::failed_before_commit};
+    }
+
+    if (require_on_disk_segments_ && request.replacement.has_value()) {
+        const std::filesystem::path rep_dir = index_dir_ / request.replacement->relative_dir;
+        std::error_code ec;
+        if (!std::filesystem::exists(rep_dir / "manifest.json", ec)) {
+            return {Status{StatusCode::not_found,
+                           "replacement segment directory missing on-disk manifest before commit"},
+                    MergeOutcomeState::failed_before_commit};
+        }
+        ManifestFileAccess files;
+        if (auto st = vdb::segment_io::verify_segment_files(rep_dir, files); !st.ok()) {
+            return {st, MergeOutcomeState::failed_before_commit};
+        }
+    }
+
     GlobalManifest next = manifest_;
     next.generation = manifest_.generation + 1U;
     prune_deleted_obsolete_dirs_locked(next);
 
     std::unordered_set<SegmentId> retired_set(request.retired_input_ids.begin(),
                                               request.retired_input_ids.end());
-    std::vector<SegmentId> newly_obsolete_ids;
+    std::vector<SegmentId> matched_ids;
+    std::vector<SegmentId> unreferenced_arm_ids;
+    std::vector<std::pair<SegmentId, std::string>> checkpoint_protected_retired;
     std::vector<GlobalSegmentEntry> retained;
     retained.reserve(next.segments.size() + 1U);
     for (auto& seg : next.segments) {
         if (retired_set.contains(seg.id)) {
-            newly_obsolete_ids.push_back(seg.id);
-            next.pending_obsolete_dirs.push_back(seg.relative_dir);
+            matched_ids.push_back(seg.id);
+            if (is_protected_by_checkpoint_locked(seg.relative_dir)) {
+                checkpoint_protected_retired.emplace_back(seg.id, seg.relative_dir);
+            } else {
+                unreferenced_arm_ids.push_back(seg.id);
+                next.pending_obsolete_dirs.push_back(seg.relative_dir);
+            }
         } else {
             retained.push_back(std::move(seg));
         }
     }
-    if (newly_obsolete_ids.size() != retired_set.size()) {
-        return {StatusCode::not_found, "merge retired input segment missing from manifest"};
+    if (matched_ids.size() != retired_set.size()) {
+        return {Status{StatusCode::not_found, "merge retired input segment missing from manifest"},
+                MergeOutcomeState::failed_before_commit};
     }
 
     if (request.replacement.has_value()) {
         if (auto st = validate_relative_path(request.replacement->relative_dir); !st.ok()) {
-            return st;
+            return {st, MergeOutcomeState::failed_before_commit};
         }
         if (retired_set.contains(request.replacement->id) ||
             std::any_of(retained.begin(), retained.end(), [&](const GlobalSegmentEntry& e) {
                 return e.id == request.replacement->id;
             })) {
-            return {StatusCode::already_exists, "replacement segment id collides in manifest"};
+            return {Status{StatusCode::already_exists,
+                           "replacement segment id collides in manifest"},
+                    MergeOutcomeState::failed_before_commit};
         }
         next.next_segment_id = std::max(next.next_segment_id, request.replacement->id + 1U);
         retained.push_back(*request.replacement);
@@ -1003,48 +1202,85 @@ Status PersistenceCoordinator::commit_merge(const MergePublishRequest& request) 
     }
     next.segments = std::move(retained);
 
-    // Apply reclaimed tombstone retirements on a serialized copy first; only mutate
-    // durable_tombstones_ after manifest persistence succeeds (or keep coherent if failed).
     auto prev_tomb_or = durable_tombstones_->snapshot();
     if (!prev_tomb_or.ok()) {
-        return prev_tomb_or.status();
+        return {prev_tomb_or.status(), MergeOutcomeState::failed_before_commit};
     }
     std::unique_ptr<TombstoneSet> candidate_tombstones;
     if (!request.reclaimed_ids.empty()) {
         auto copy_or = TombstoneSet::deserialize(manifest_.tombstone_blob);
         if (!copy_or.ok()) {
-            return copy_or.status();
+            return {copy_or.status(), MergeOutcomeState::failed_before_commit};
         }
         candidate_tombstones = std::move(copy_or).value();
         if (auto st = candidate_tombstones->retire_batch(request.reclaimed_ids); !st.ok()) {
-            return st;
+            return {st, MergeOutcomeState::failed_before_commit};
         }
         auto next_snap_or = candidate_tombstones->snapshot();
         if (!next_snap_or.ok()) {
-            return next_snap_or.status();
+            return {next_snap_or.status(), MergeOutcomeState::failed_before_commit};
         }
         auto blob_or = TombstoneSet::serialize(*next_snap_or.value());
         if (!blob_or.ok()) {
-            return blob_or.status();
+            return {blob_or.status(), MergeOutcomeState::failed_before_commit};
         }
         next.tombstone_blob = std::move(blob_or).value();
+
+        if (request.reclaimed_through_lsn > next.wal_checkpoint_lsn) {
+            std::unordered_map<VecId, Lsn> wm_map;
+            wm_map.reserve(next.reclaimed_watermarks.size() + request.reclaimed_ids.size());
+            for (const auto& existing_wm : next.reclaimed_watermarks) {
+                wm_map[existing_wm.id] = existing_wm.wal_lsn;
+            }
+            for (const VecId rec_id : request.reclaimed_ids) {
+                auto& entry_lsn = wm_map[rec_id];
+                entry_lsn = std::max(entry_lsn, request.reclaimed_through_lsn);
+            }
+            next.reclaimed_watermarks.clear();
+            next.reclaimed_watermarks.reserve(wm_map.size());
+            for (const auto& [wm_id, wm_lsn] : wm_map) {
+                if (wm_lsn > next.wal_checkpoint_lsn) {
+                    next.reclaimed_watermarks.push_back(ReclaimedWatermark{wm_id, wm_lsn});
+                }
+            }
+        }
     }
 
-    if (auto st = persist_manifest_locked(next, fault_hook_); !st.ok()) {
-        return st;
+    const DurableWriteResult write_res = persist_manifest_locked(next, fault_hook_);
+    if (!write_res.status.ok()) {
+        if (write_res.replaced_on_disk()) {
+            latch_post_replace_poison_locked(write_res.status, next);
+            return {write_res.status, MergeOutcomeState::failed_after_commit};
+        }
+        return {write_res.status, MergeOutcomeState::failed_before_commit};
     }
 
     if (candidate_tombstones) {
         durable_tombstones_ = std::move(candidate_tombstones);
-        recent_retirements_.push_back(
-            MergeRetirementRecord{next.generation, request.reclaimed_ids});
-        while (recent_retirements_.size() > kMaxRecentRetirements) {
-            recent_retirements_.pop_front();
+        if (request.job_id != 0U) {
+            auto& entry = pending_publication_retirements_[request.job_id];
+            entry.insert(entry.end(), request.reclaimed_ids.begin(), request.reclaimed_ids.end());
+        } else {
+            ++retirement_fence_epoch_;
+            recent_retirements_.push_back(
+                MergeRetirementRecord{retirement_fence_epoch_, request.reclaimed_ids});
+            while (recent_retirements_.size() > kMaxRecentRetirements) {
+                recent_retirements_.pop_front();
+            }
         }
     }
 
-    // Arm retirement tokens ONLY after manifest replacement is durable.
-    for (const SegmentId obs_id : newly_obsolete_ids) {
+    for (const auto& [seg_id, rel_dir] : checkpoint_protected_retired) {
+        const auto it = tracked_segments_.find(seg_id);
+        if (it != tracked_segments_.end()) {
+            checkpoint_held_tokens_[rel_dir] = it->second;
+            tracked_segments_.erase(it);
+        }
+    }
+
+    // Arm retirement tokens ONLY after manifest replacement is durable and unreferenced
+    // by any retained checkpoint.
+    for (const SegmentId obs_id : unreferenced_arm_ids) {
         const auto it = tracked_segments_.find(obs_id);
         if (it != tracked_segments_.end()) {
             if (auto tok = it->second.lock()) {
@@ -1055,17 +1291,54 @@ Status PersistenceCoordinator::commit_merge(const MergePublishRequest& request) 
     }
 
     manifest_ = std::move(next);
-    return {};
+    return {{}, MergeOutcomeState::succeeded_committed};
+}
+
+Status PersistenceCoordinator::commit_merge(const MergePublishRequest& request) {
+    return commit_merge_with_outcome(request).status;
+}
+
+void PersistenceCoordinator::acknowledge_merge_published(MergeJobId job_id) {
+    if (job_id == 0U) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    ++retirement_fence_epoch_;
+    const auto it = pending_publication_retirements_.find(job_id);
+    if (it != pending_publication_retirements_.end()) {
+        recent_retirements_.push_back(
+            MergeRetirementRecord{retirement_fence_epoch_, std::move(it->second)});
+        pending_publication_retirements_.erase(it);
+        while (recent_retirements_.size() > kMaxRecentRetirements) {
+            recent_retirements_.pop_front();
+        }
+    }
+}
+
+StatusOr<CheckpointEntry> PersistenceCoordinator::create_checkpoint() {
+    Lsn durable_lsn = 0;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        durable_lsn = manifest_.wal_checkpoint_lsn;
+    }
+    return create_checkpoint(durable_lsn);
 }
 
 StatusOr<CheckpointEntry> PersistenceCoordinator::create_checkpoint(Lsn wal_lsn) {
     std::lock_guard<std::mutex> lock(mu_);
+    if (persistence_poisoned_) {
+        return persistence_poison_status_;
+    }
+    if (wal_lsn > manifest_.wal_checkpoint_lsn) {
+        return Status{StatusCode::failed_precondition,
+                      "cannot advance checkpoint past durable manifest wal_checkpoint_lsn"};
+    }
+
     GlobalManifest next = manifest_;
     next.generation = manifest_.generation + 1U;
-    next.wal_checkpoint_lsn = std::max(next.wal_checkpoint_lsn, wal_lsn);
     prune_deleted_obsolete_dirs_locked(next);
 
-    const std::uint64_t ckpt_id = next_checkpoint_id_++;
+    const std::uint64_t ckpt_id = next_checkpoint_id_;
     const std::string rel = "checkpoints/ckpt_" + std::to_string(ckpt_id) + "_" +
                             std::to_string(next.generation) + ".vdbm";
     CheckpointEntry entry{
@@ -1086,26 +1359,87 @@ StatusOr<CheckpointEntry> PersistenceCoordinator::create_checkpoint(Lsn wal_lsn)
     }
 
     next.checkpoints.push_back(entry);
-    std::vector<std::string> pruned_paths;
+    std::vector<CheckpointEntry> pruned_entries;
     while (next.checkpoints.size() > max_retained_checkpoints_) {
-        pruned_paths.push_back(std::move(next.checkpoints.front().relative_path));
+        pruned_entries.push_back(std::move(next.checkpoints.front()));
         next.checkpoints.erase(next.checkpoints.begin());
     }
 
-    if (auto st = persist_manifest_locked(next, fault_hook_); !st.ok()) {
-        return st;
+    std::unordered_set<std::string> live_or_retained;
+    for (const auto& s : next.segments) {
+        live_or_retained.insert(s.relative_dir);
     }
-    manifest_ = std::move(next);
+    for (const auto& retained_ckpt : next.checkpoints) {
+        if (const auto it = checkpoint_segment_dirs_.find(retained_ckpt.checkpoint_id);
+            it != checkpoint_segment_dirs_.end()) {
+            live_or_retained.insert(it->second.begin(), it->second.end());
+        }
+    }
 
-    for (const auto& old_rel : pruned_paths) {
-        std::error_code ec;
-        std::filesystem::remove(index_dir_ / old_rel, ec);
+    std::vector<std::string> newly_unprotected_dirs;
+    for (const auto& pruned : pruned_entries) {
+        const auto it = checkpoint_segment_dirs_.find(pruned.checkpoint_id);
+        if (it == checkpoint_segment_dirs_.end()) {
+            continue;
+        }
+        for (const auto& dir : it->second) {
+            if (!live_or_retained.contains(dir)) {
+                newly_unprotected_dirs.push_back(dir);
+                if (std::find(next.pending_obsolete_dirs.begin(), next.pending_obsolete_dirs.end(),
+                              dir) == next.pending_obsolete_dirs.end()) {
+                    next.pending_obsolete_dirs.push_back(dir);
+                }
+            }
+        }
     }
+
+    const DurableWriteResult write_res = persist_manifest_locked(next, fault_hook_);
+    if (!write_res.status.ok()) {
+        if (write_res.replaced_on_disk()) {
+            latch_post_replace_poison_locked(write_res.status, next);
+        } else {
+            std::error_code rm_ec;
+            std::filesystem::remove(index_dir_ / rel, rm_ec);
+        }
+        return write_res.status;
+    }
+
+    next_checkpoint_id_ = ckpt_id + 1U;
+    std::vector<std::string> new_ckpt_dirs;
+    new_ckpt_dirs.reserve(next.segments.size());
+    for (const auto& s : next.segments) {
+        new_ckpt_dirs.push_back(s.relative_dir);
+    }
+    checkpoint_segment_dirs_[ckpt_id] = std::move(new_ckpt_dirs);
+    for (const auto& pruned : pruned_entries) {
+        checkpoint_segment_dirs_.erase(pruned.checkpoint_id);
+        std::error_code ec;
+        std::filesystem::remove(index_dir_ / pruned.relative_path, ec);
+    }
+
+    for (const auto& obs_dir : newly_unprotected_dirs) {
+        const auto held_it = checkpoint_held_tokens_.find(obs_dir);
+        if (held_it != checkpoint_held_tokens_.end()) {
+            if (auto tok = held_it->second.lock()) {
+                tok->armed.store(true, std::memory_order_release);
+                checkpoint_held_tokens_.erase(held_it);
+                continue;
+            }
+            checkpoint_held_tokens_.erase(held_it);
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(index_dir_ / obs_dir, ec);
+    }
+
+    manifest_ = std::move(next);
     return entry;
 }
 
 Status PersistenceCoordinator::mark_wal_truncated(Lsn through) {
     std::lock_guard<std::mutex> lock(mu_);
+    if (persistence_poisoned_) {
+        return persistence_poison_status_;
+    }
     if (through <= manifest_.wal_truncated_through) {
         return {};
     }
@@ -1117,8 +1451,12 @@ Status PersistenceCoordinator::mark_wal_truncated(Lsn through) {
     next.generation = manifest_.generation + 1U;
     next.wal_truncated_through = through;
     prune_deleted_obsolete_dirs_locked(next);
-    if (auto st = persist_manifest_locked(next, fault_hook_); !st.ok()) {
-        return st;
+    const DurableWriteResult write_res = persist_manifest_locked(next, fault_hook_);
+    if (!write_res.status.ok()) {
+        if (write_res.replaced_on_disk()) {
+            latch_post_replace_poison_locked(write_res.status, next);
+        }
+        return write_res.status;
     }
     manifest_ = std::move(next);
     return {};
@@ -1145,6 +1483,16 @@ GlobalManifest PersistenceCoordinator::manifest_snapshot() const {
     return manifest_;
 }
 
+std::vector<std::string> PersistenceCoordinator::protected_checkpoint_segment_dirs() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::unordered_set<std::string> unique_dirs;
+    for (const auto& [ckpt_id, dirs] : checkpoint_segment_dirs_) {
+        (void)ckpt_id;
+        unique_dirs.insert(dirs.begin(), dirs.end());
+    }
+    return std::vector<std::string>(unique_dirs.begin(), unique_dirs.end());
+}
+
 StatusOr<std::shared_ptr<const TombstoneSnapshot>>
 PersistenceCoordinator::tombstone_snapshot() const {
     std::lock_guard<std::mutex> lock(mu_);
@@ -1156,13 +1504,26 @@ void PersistenceCoordinator::set_fault_hook(ManifestFaultHook hook) {
     fault_hook_ = std::move(hook);
 }
 
-Status PersistenceCoordinator::persist_manifest_locked(const GlobalManifest& next_manifest,
-                                                       const ManifestFaultHook& hook) {
+DurableWriteResult
+PersistenceCoordinator::persist_manifest_locked(const GlobalManifest& next_manifest,
+                                                const ManifestFaultHook& hook) {
     auto encoded_or = encode_global_manifest(next_manifest);
     if (!encoded_or.ok()) {
-        return encoded_or.status();
+        return {encoded_or.status(), DurableWritePhase::not_started_or_before_replace};
     }
-    return write_file_atomic_durable(manifest_path(), encoded_or.value(), hook);
+    return write_file_atomic_durable_with_outcome(manifest_path(), encoded_or.value(), hook);
+}
+
+void PersistenceCoordinator::latch_post_replace_poison_locked(
+    const Status& status, const GlobalManifest& committed_manifest) {
+    persistence_poisoned_ = true;
+    persistence_poison_status_ = status.ok()
+                                     ? Status{StatusCode::failed_precondition,
+                                              "manifest persistence diverged after replace"}
+                                     : status;
+    // Keep in-memory generation/state at least as recent as what replaced MANIFEST on disk
+    // while poisoning subsequent mutations so stale state can never overwrite disk.
+    manifest_ = committed_manifest;
 }
 
 void PersistenceCoordinator::prune_deleted_obsolete_dirs_locked(GlobalManifest& manifest) const {
@@ -1170,6 +1531,23 @@ void PersistenceCoordinator::prune_deleted_obsolete_dirs_locked(GlobalManifest& 
         std::error_code ec;
         return !std::filesystem::exists(index_dir_ / rel, ec);
     });
+}
+
+bool PersistenceCoordinator::is_protected_by_checkpoint_locked(
+    std::string_view relative_dir, std::uint64_t ignore_ckpt_id) const {
+    for (const auto& ckpt : manifest_.checkpoints) {
+        if (ckpt.checkpoint_id == ignore_ckpt_id) {
+            continue;
+        }
+        const auto it = checkpoint_segment_dirs_.find(ckpt.checkpoint_id);
+        if (it == checkpoint_segment_dirs_.end()) {
+            continue;
+        }
+        if (std::find(it->second.begin(), it->second.end(), relative_dir) != it->second.end()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace vdb::lsm
