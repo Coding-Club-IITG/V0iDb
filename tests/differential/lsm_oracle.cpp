@@ -317,12 +317,16 @@ class LsmOracleTest : public testing::Test {
                     auto read_or = unit.segment->read();
                     ASSERT_TRUE(read_or.ok()) << read_or.status().message();
                     const auto& guard = read_or.value();
-                    const auto& vectors = guard->vectors();
-                    const auto& metadata = guard->metadata();
+                    const VectorStore& vectors = guard->vectors();
+                    const MetadataStore& metadata = guard->metadata();
+                    ASSERT_EQ(vectors.dimension(), kWorkloadDim);
+                    ASSERT_GE(vectors.stride(), kWorkloadDim);
                     std::uint64_t unit_live = 0;
                     for (std::uint64_t r = 0; r < vectors.size(); ++r) {
                         const auto row = static_cast<RowId>(r);
-                        const auto ext_id = vectors.id(row).value();
+                        const auto id_or = vectors.id(row);
+                        ASSERT_TRUE(id_or.ok()) << id_or.status().message();
+                        const auto ext_id = id_or.value();
                         if (snap.tombstones->contains(ext_id)) {
                             observed_tombstoned_physical.push_back(ext_id);
                             continue;
@@ -332,19 +336,22 @@ class LsmOracleTest : public testing::Test {
 
                         const auto it = payloads.find(ext_id);
                         ASSERT_NE(it, payloads.end());
-                        const auto view = vectors.at(row).value();
+                        const auto view_or = vectors.at(row);
+                        ASSERT_TRUE(view_or.ok()) << view_or.status().message();
+                        const auto view = view_or.value();
+                        ASSERT_EQ(view.size(), vectors.stride());
                         for (std::uint32_t d = 0; d < kWorkloadDim; ++d) {
                             EXPECT_EQ(view[d], it->second.first[d]);
                         }
                         for (std::uint32_t d = kWorkloadDim; d < vectors.stride(); ++d) {
                             EXPECT_EQ(view[d], 0U);
                         }
-                        const auto meta_blob = metadata.at(row).value();
-                        EXPECT_EQ(meta_blob.size(), it->second.second.size());
-                        if (!meta_blob.empty()) {
-                            EXPECT_TRUE(std::equal(meta_blob.begin(), meta_blob.end(),
-                                                   it->second.second.begin()));
-                        }
+                        const auto meta_or = metadata.at(row);
+                        ASSERT_TRUE(meta_or.ok()) << meta_or.status().message();
+                        const auto meta_blob = meta_or.value();
+                        ASSERT_EQ(meta_blob.size(), it->second.second.size());
+                        EXPECT_TRUE(std::equal(meta_blob.begin(), meta_blob.end(),
+                                               it->second.second.begin(), it->second.second.end()));
                     }
                     EXPECT_EQ(unit_live, unit.live_vectors);
                 }

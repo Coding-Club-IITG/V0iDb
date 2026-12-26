@@ -33,7 +33,14 @@
 namespace vdb::lsm::test {
 
 inline constexpr std::uint32_t compute_padded_stride(std::uint32_t dim) noexcept {
-    return ((dim + dimension_multiple - 1U) / dimension_multiple) * dimension_multiple;
+    if (dim == 0U) {
+        return 0U;
+    }
+    const std::uint64_t padded =
+        ((static_cast<std::uint64_t>(dim) + dimension_multiple - 1U) / dimension_multiple) *
+        dimension_multiple;
+    return padded > std::numeric_limits<std::uint32_t>::max() ? 0U
+                                                              : static_cast<std::uint32_t>(padded);
 }
 
 struct StoredRow {
@@ -182,6 +189,9 @@ class FakeMutableSegment final : public MutableSegment {
         if (finalized_) {
             return {StatusCode::failed_precondition, "segment already finalized"};
         }
+        if (dim_ == 0U || stride_ < dim_) {
+            return {StatusCode::invalid_argument, "dimension must be positive"};
+        }
         if (vector.size() != dim_) {
             return {StatusCode::invalid_argument, "dimension mismatch"};
         }
@@ -197,6 +207,9 @@ class FakeMutableSegment final : public MutableSegment {
 
     Status insert_batch(std::span<const std::uint8_t> vectors, std::span<const VecId> ids,
                         std::span<const Blob> metadata, Counters& counters) override {
+        if (dim_ == 0U || stride_ < dim_) {
+            return {StatusCode::invalid_argument, "dimension must be positive"};
+        }
         if (ids.empty()) {
             if (!vectors.empty() || !metadata.empty()) {
                 return {StatusCode::invalid_argument,
@@ -210,6 +223,13 @@ class FakeMutableSegment final : public MutableSegment {
         }
         if (!metadata.empty() && metadata.size() != ids.size()) {
             return {StatusCode::invalid_argument, "metadata size mismatch"};
+        }
+        std::unordered_map<VecId, bool> seen;
+        seen.reserve(ids.size());
+        for (const VecId id : ids) {
+            if (!seen.emplace(id, true).second) {
+                return {StatusCode::invalid_argument, "duplicate id in batch"};
+            }
         }
         for (std::size_t i = 0; i < ids.size(); ++i) {
             const Blob meta = metadata.empty() ? Blob{} : metadata[i];
@@ -312,7 +332,7 @@ class FakeSegmentBuilder final : public SegmentBuilder {
         if (options.config.dimension != 0U && dim != options.config.dimension) {
             return Status{StatusCode::invalid_argument, "vector store dimension mismatch"};
         }
-        if (dim == 0U || stride < dim) {
+        if (dim == 0U || stride < dim || (stride % dimension_multiple) != 0U) {
             return Status{StatusCode::invalid_argument, "invalid vector store shape"};
         }
 
@@ -591,15 +611,19 @@ class ManualExecutor final : public ThreadPool {
         if (grain == 0U) {
             return {StatusCode::invalid_argument, "grain must be positive"};
         }
+        if (count > 0U && !task) {
+            return {StatusCode::invalid_argument, "chunk task is null"};
+        }
         // Run all chunks and return the lowest-index error to match the ThreadPool contract.
         Status first_error;
         std::size_t chunk_index = 0;
-        for (std::size_t begin = 0; begin < count; begin += grain) {
-            const std::size_t end = std::min(begin + grain, count);
+        for (std::size_t begin = 0; begin < count;) {
+            const std::size_t end = begin + std::min(grain, count - begin);
             const Status st = task(begin, end, chunk_index++);
             if (!st.ok() && first_error.ok()) {
                 first_error = st;
             }
+            begin = end;
         }
         return first_error;
     }
@@ -741,8 +765,18 @@ class FakeMergeBackend final : public MergeBackend {
         }
 
         MergeTaskResult result;
+        if (dim_ == 0U || stride_ < dim_) {
+            result.state = MergeOutcomeState::failed_before_commit;
+            result.status = {StatusCode::invalid_argument, "invalid merge backend dimension"};
+            return result;
+        }
         std::vector<StoredRow> surviving;
         for (const auto& input : spec.inputs) {
+            if (!input.segment) {
+                result.state = MergeOutcomeState::failed_before_commit;
+                result.status = {StatusCode::invalid_argument, "merge input segment is null"};
+                return result;
+            }
             auto read_or = input.segment->read();
             if (!read_or.ok()) {
                 result.state = MergeOutcomeState::failed_before_commit;
@@ -752,6 +786,18 @@ class FakeMergeBackend final : public MergeBackend {
             const auto& guard = read_or.value();
             const VectorStore& vectors = guard->vectors();
             const MetadataStore& metadata = guard->metadata();
+            if (vectors.dimension() != dim_ || vectors.stride() != stride_) {
+                result.state = MergeOutcomeState::failed_before_commit;
+                result.status = {StatusCode::invalid_argument,
+                                 "merge input dimension or stride mismatch"};
+                return result;
+            }
+            if (vectors.size() > std::numeric_limits<RowId>::max()) {
+                result.state = MergeOutcomeState::failed_before_commit;
+                result.status = {StatusCode::invalid_argument,
+                                 "merge input row count exceeds RowId"};
+                return result;
+            }
             for (std::uint64_t r = 0; r < vectors.size(); ++r) {
                 const auto row = static_cast<RowId>(r);
                 const auto id_or = vectors.id(row);
@@ -770,6 +816,12 @@ class FakeMergeBackend final : public MergeBackend {
                 if (!vec_or.ok() || !meta_or.ok()) {
                     result.state = MergeOutcomeState::failed_before_commit;
                     result.status = !vec_or.ok() ? vec_or.status() : meta_or.status();
+                    return result;
+                }
+                if (vec_or.value().size() != stride_) {
+                    result.state = MergeOutcomeState::failed_before_commit;
+                    result.status = {StatusCode::invalid_argument,
+                                     "merge input row view size does not match stride"};
                     return result;
                 }
                 StoredRow out;
@@ -839,9 +891,19 @@ class BuilderMergeBackend final : public MergeBackend {
             result.status = {StatusCode::failed_precondition, "segment builder is null"};
             return result;
         }
+        if (config_.dimension == 0U || stride_ < config_.dimension) {
+            result.state = MergeOutcomeState::failed_before_commit;
+            result.status = {StatusCode::invalid_argument, "invalid builder backend dimension"};
+            return result;
+        }
 
         auto surviving = std::make_shared<std::vector<StoredRow>>();
         for (const auto& input : spec.inputs) {
+            if (!input.segment) {
+                result.state = MergeOutcomeState::failed_before_commit;
+                result.status = {StatusCode::invalid_argument, "merge input segment is null"};
+                return result;
+            }
             auto read_or = input.segment->read();
             if (!read_or.ok()) {
                 result.state = MergeOutcomeState::failed_before_commit;
@@ -851,6 +913,18 @@ class BuilderMergeBackend final : public MergeBackend {
             const auto& guard = read_or.value();
             const VectorStore& vectors = guard->vectors();
             const MetadataStore& metadata = guard->metadata();
+            if (vectors.dimension() != config_.dimension || vectors.stride() != stride_) {
+                result.state = MergeOutcomeState::failed_before_commit;
+                result.status = {StatusCode::invalid_argument,
+                                 "merge input dimension or stride mismatch"};
+                return result;
+            }
+            if (vectors.size() > std::numeric_limits<RowId>::max()) {
+                result.state = MergeOutcomeState::failed_before_commit;
+                result.status = {StatusCode::invalid_argument,
+                                 "merge input row count exceeds RowId"};
+                return result;
+            }
             for (std::uint64_t r = 0; r < vectors.size(); ++r) {
                 const auto row = static_cast<RowId>(r);
                 const auto id_or = vectors.id(row);
@@ -869,6 +943,12 @@ class BuilderMergeBackend final : public MergeBackend {
                 if (!vec_or.ok() || !meta_or.ok()) {
                     result.state = MergeOutcomeState::failed_before_commit;
                     result.status = !vec_or.ok() ? vec_or.status() : meta_or.status();
+                    return result;
+                }
+                if (vec_or.value().size() != stride_) {
+                    result.state = MergeOutcomeState::failed_before_commit;
+                    result.status = {StatusCode::invalid_argument,
+                                     "merge input row view size does not match stride"};
                     return result;
                 }
                 StoredRow out;

@@ -289,5 +289,115 @@ TEST(LsmTestDoublesTest, BuilderMergeBackendRunsEndToEndWithCoreLsmIndex) {
     ASSERT_TRUE(index.shutdown(true).ok());
 }
 
+TEST(LsmTestDoublesTest, BuilderMergeBackendRejectsDimensionAndStrideMismatches) {
+    Config cfg;
+    cfg.dimension = 4;
+    cfg.seal_threshold = 2;
+    cfg.durability = Durability::sync_on_write;
+    cfg.backpressure = Backpressure::reject_inserts;
+
+    ManualExecutor fg(true);
+    ManualExecutor bg(true);
+    auto builder = std::make_shared<FakeSegmentBuilder>();
+    BuilderMergeBackend backend(cfg, builder, fg, bg);
+
+    // Mismatched dimension (dim = 8 vs expected 4).
+    StoredRow dim_row;
+    dim_row.id = 1;
+    dim_row.vec.assign(32U, 1U);
+    auto wrong_dim_seg =
+        std::make_shared<FakeImmutableSegment>(10U, 8U, 32U, std::vector<StoredRow>{dim_row});
+    MergeTaskSpec dim_spec;
+    dim_spec.job_id = 1;
+    dim_spec.output_id = 99;
+    dim_spec.output_level = 1;
+    dim_spec.inputs.push_back(MergeInputSegment{wrong_dim_seg, 10U, 0U});
+    const auto dim_res = backend.execute(dim_spec);
+    EXPECT_EQ(dim_res.state, MergeOutcomeState::failed_before_commit);
+    EXPECT_EQ(dim_res.status.code(), StatusCode::invalid_argument);
+    EXPECT_EQ(builder->build_calls(), 0U);
+
+    // Mismatched stride (stride = 64 vs expected 32 for dim = 4).
+    StoredRow stride_row;
+    stride_row.id = 2;
+    stride_row.vec.assign(64U, 2U);
+    auto wrong_stride_seg =
+        std::make_shared<FakeImmutableSegment>(11U, 4U, 64U, std::vector<StoredRow>{stride_row});
+    MergeTaskSpec stride_spec;
+    stride_spec.job_id = 2;
+    stride_spec.output_id = 100;
+    stride_spec.output_level = 1;
+    stride_spec.inputs.push_back(MergeInputSegment{wrong_stride_seg, 11U, 0U});
+    const auto stride_res = backend.execute(stride_spec);
+    EXPECT_EQ(stride_res.state, MergeOutcomeState::failed_before_commit);
+    EXPECT_EQ(stride_res.status.code(), StatusCode::invalid_argument);
+    EXPECT_EQ(builder->build_calls(), 0U);
+
+    // Same validation on FakeMergeBackend as well.
+    FakeMergeBackend fake_backend(4U);
+    const auto fake_dim_res = fake_backend.execute(dim_spec);
+    EXPECT_EQ(fake_dim_res.state, MergeOutcomeState::failed_before_commit);
+    EXPECT_EQ(fake_dim_res.status.code(), StatusCode::invalid_argument);
+
+    const auto fake_stride_res = fake_backend.execute(stride_spec);
+    EXPECT_EQ(fake_stride_res.state, MergeOutcomeState::failed_before_commit);
+    EXPECT_EQ(fake_stride_res.status.code(), StatusCode::invalid_argument);
+}
+
+TEST(LsmTestDoublesTest, ManualExecutorParallelForHandlesHugeGrainWithoutOverflow) {
+    ManualExecutor exec(false);
+    std::vector<std::pair<std::size_t, std::size_t>> chunks;
+    const std::size_t max_size = std::numeric_limits<std::size_t>::max();
+
+    const Status st1 = exec.parallel_for(
+        5U, max_size, [&](std::size_t begin, std::size_t end, std::size_t chunk_index) -> Status {
+            EXPECT_EQ(chunk_index, 0U);
+            chunks.emplace_back(begin, end);
+            return {};
+        });
+    ASSERT_TRUE(st1.ok()) << st1.message();
+    ASSERT_EQ(chunks.size(), 1U);
+    EXPECT_EQ(chunks[0], (std::pair<std::size_t, std::size_t>{0U, 5U}));
+
+    chunks.clear();
+    const Status st2 = exec.parallel_for(
+        7U, max_size - 2U,
+        [&](std::size_t begin, std::size_t end, std::size_t chunk_index) -> Status {
+            EXPECT_EQ(chunk_index, 0U);
+            chunks.emplace_back(begin, end);
+            return {};
+        });
+    ASSERT_TRUE(st2.ok()) << st2.message();
+    ASSERT_EQ(chunks.size(), 1U);
+    EXPECT_EQ(chunks[0], (std::pair<std::size_t, std::size_t>{0U, 7U}));
+
+    // Zero count succeeds without invoking task; null task with non-zero count is rejected.
+    EXPECT_TRUE(exec.parallel_for(0U, max_size, {}).ok());
+    EXPECT_EQ(exec.parallel_for(3U, 1U, {}).code(), StatusCode::invalid_argument);
+}
+
+TEST(LsmTestDoublesTest, FakeMutableSegmentRejectsZeroDimensionAndDuplicateBatchIds) {
+    FakeMutableSegment zero_dim_seg(1U, 0U);
+    Counters counters;
+    const std::vector<std::uint8_t> empty_vecs;
+    const std::vector<VecId> single_id = {42U};
+
+    EXPECT_EQ(zero_dim_seg.insert(empty_vecs, 42U, {}, counters).code(),
+              StatusCode::invalid_argument);
+    EXPECT_EQ(zero_dim_seg.insert_batch(empty_vecs, single_id, {}, counters).code(),
+              StatusCode::invalid_argument);
+    EXPECT_EQ(zero_dim_seg.insert_batch(empty_vecs, {}, {}, counters).code(),
+              StatusCode::invalid_argument);
+
+    FakeMutableSegment seg(2U, 4U);
+    const std::vector<std::uint8_t> dup_vecs = {1, 2, 3, 4, 5, 6, 7, 8};
+    const std::vector<VecId> dup_ids = {7U, 7U};
+    EXPECT_EQ(seg.insert_batch(dup_vecs, dup_ids, {}, counters).code(),
+              StatusCode::invalid_argument);
+    auto read_or = seg.read();
+    ASSERT_TRUE(read_or.ok());
+    EXPECT_EQ(read_or.value()->vectors().size(), 0U);
+}
+
 } // namespace
 } // namespace vdb::lsm::test

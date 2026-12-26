@@ -311,5 +311,20 @@ TEST(QueryPlanTest, DeterministicAcrossRepeatedInvocations) {
     }
 }
 
+TEST(QueryPlanTest, ExtremeRatioWithExactPowerOfTwo128Sum) {
+    // 1 + UINT64_MAX == 2^64 (Uint128{hi=1, lo=0}), testing exact 128-bit power-of-two division.
+    constexpr std::uint64_t max_u64 = std::numeric_limits<std::uint64_t>::max();
+    const std::vector<LiveUnit> units = {
+        make_unit(1, 1U, 0, true),
+        make_unit(2, max_u64, 1, false),
+    };
+    const auto res = QueryPlan::allocate(units, SearchParams{.posting_budget = 12});
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    ASSERT_EQ(res.value().size(), 2U);
+    EXPECT_EQ(sum_postings(res.value()), 12U);
+    EXPECT_EQ(res.value()[0].postings, 1U);
+    EXPECT_EQ(res.value()[1].postings, 11U);
+}
+
 } // namespace
 } // namespace vdb::lsm
