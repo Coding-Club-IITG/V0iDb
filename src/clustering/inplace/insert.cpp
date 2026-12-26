@@ -20,9 +20,14 @@ template <typename T> void reserve_one(std::vector<T>& values) {
     }
 }
 
-void append_owner(Posting& post, RowId r, CentroidDistance distance) {
-    post.owned.push_back(r);
-    post.radius_sq = std::max(post.radius_sq, distance);
+struct OwnerAppend {
+    RowId row;
+    CentroidDistance distance;
+};
+
+void append_owner(Posting& post, OwnerAppend entry) {
+    post.owned.push_back(entry.row);
+    post.radius_sq = std::max(post.radius_sq, entry.distance);
 }
 
 } // namespace
@@ -153,7 +158,7 @@ StatusOr<PreparedInsert> apply_row(ActiveState& state, VectorView input, InsertP
     auto& stage = *result.stage;
     stage.stage_input(input);
     const PostingId parent = row.owner;
-    append_owner(stage.edit(parent), r, plan.owner_distance);
+    append_owner(stage.edit(parent), {r, plan.owner_distance});
     stage.edit(row.nearest).nearest_of.push_back(r);
     for (const auto& entry : row.overlap) {
         stage.edit(entry.posting).append_overlap({r, entry.distance});
@@ -179,7 +184,7 @@ void PreparedInsert::publish(ActiveState& state, VectorView input, VecId id,
             state.postings.swap(seed->postings);
             std::swap(state.hierarchy, seed->hierarchy);
         } else {
-            append_owner(state.postings[row.owner], r, plan.owner_distance);
+            append_owner(state.postings[row.owner], {r, plan.owner_distance});
             nearest_index_append_prepared(state.postings[row.nearest], r);
             for (const auto& entry : row.overlap) {
                 state.postings[entry.posting].append_overlap({r, entry.distance});

@@ -27,7 +27,7 @@ struct RouteWork {
 };
 
 constexpr std::size_t initial_row_limit = 16'384;
-constexpr std::size_t initial_vector_budget = 16 * 1024 * 1024;
+constexpr std::size_t initial_vector_budget = std::size_t{16} * 1024 * 1024;
 
 std::size_t grow(std::size_t capacity, std::size_t required, std::size_t limit) {
     if (required > limit) {

@@ -194,7 +194,7 @@ class Repairer {
             }
             return {};
         };
-        const auto status = run_chunks(k, grain, body, [&]() noexcept {
+        auto status = run_chunks(k, grain, body, [&]() noexcept {
             for (auto t : tested) {
                 stats_.postings_tested += t;
             }

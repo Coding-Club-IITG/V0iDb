@@ -257,7 +257,7 @@ TEST_F(PersistSegment, RoundTripsInsertionOrderAndGeometryWithOneGuard) {
         const auto& actual = posting.value();
         const auto& expected = source.postings[p];
         EXPECT_EQ(actual.id, p);
-        EXPECT_EQ(actual.centroid.data(), levels[0].centroids.data.data() + 32 * p);
+        EXPECT_EQ(actual.centroid.data(), levels[0].centroids.data.data() + std::size_t{32} * p);
         EXPECT_TRUE(std::ranges::equal(actual.centroid, expected.centroid));
         EXPECT_TRUE(std::ranges::equal(actual.owned, expected.owned));
         EXPECT_TRUE(std::ranges::equal(actual.overlap_rows, expected.overlap_rows));
