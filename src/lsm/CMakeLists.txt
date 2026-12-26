@@ -4,7 +4,9 @@ add_library(vdb_lsm STATIC
     manifest.cpp
     merge.cpp
     query_plan.cpp
+    recovery.cpp
     tombstones.cpp
+    vacuum.cpp
 )
 add_library(vdb::lsm ALIAS vdb_lsm)
 target_include_directories(vdb_lsm PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
