@@ -10,18 +10,19 @@
 
 1. **Zero-copy merge input adaptation (`CompositeVectorStore`, `CompositeMetadataStore`):**
    - Never materialize the full surviving dataset in RAM when invoking `SegmentBuilder::build()`.
-   - Pin `SegmentRead` guards across the entire build, filter out tombstoned external IDs using the pinned `Tombstones` snapshot, validate uniform `dimension` and 32-element `stride`, enforce `< 2^32` total surviving rows, and preserve exact row-aligned metadata (`none` / `sparse` / `dense`).
+   - Pin `SegmentRead` guards across the entire build, filter out tombstoned external IDs using the pinned `Tombstones` snapshot, validate uniform `dimension` and 32-element `stride`, enforce `< 2^32` total surviving rows, preserve exact row-aligned metadata (`none` / `sparse` / `dense`), and bound non-contiguous scratch block allocations via an LRU cache keyed by `(first, count)`.
 2. **Serialized, crash-atomic manifest publication (`PersistenceCoordinator`):**
-   - A single coordinator mutex serializes all durable manifest transitions (`seal`, `merge`, `vacuum`, `checkpoint`) so concurrent writer-thread seals and background-pool merges never clobber one another.
-   - Tombstone state inside the coordinator is monotonic per generation: a concurrent `SealCommit` whose snapshot was taken before a `MergeBackend` retired tombstones **must not** overwrite the retired state in the manifest.
-   - `empty_replacement` merges/vacuums (all rows tombstoned) are durably committed by removing the input segment entries and retiring reclaimed tombstones in the manifest without writing a physical segment.
+   - A single coordinator mutex serializes all durable manifest transitions (`seal`, `merge`, `vacuum`, `checkpoint`, `mark_wal_truncated`) so concurrent writer-thread seals and background-pool merges never clobber one another.
+   - Tombstone state inside the coordinator is monotonic per publication epoch: a concurrent `SealCommit` whose snapshot was taken before a committed merge finished publishing into `CoreLsmIndex` (including the commit-to-publication window) **must not** resurrect tombstones already retired by that merge.
+   - Production persistence (`require_on_disk_segments = true`) verifies on-disk `segment_io` files before publishing any sealed or merged segment entry to `MANIFEST`. Mock/virtual segment doubles require explicit opt-in (`allow_virtual_segments_for_testing = true`).
+   - Failures after `atomic_replace()` return an explicit `DurableWritePhase::replaced_on_disk` / `MergeOutcomeState::failed_after_commit` outcome and poison `PersistenceCoordinator` so stale in-memory state can never overwrite an advanced manifest on disk.
 3. **Safe deferred segment retirement:**
-   - Obsolete segment directories replaced by merge/vacuum are never unlinked while any `LsmSnapshot` (or `SegmentRead`) still holds a `std::shared_ptr<const Segment>`.
-   - `PersistenceCoordinator` wraps published `Segment` handles (or tracks refcounts/retirement hooks) so obsolete segment directories are removed only after all snapshot holders drop their references, and records pending obsolete relative directories on disk / cleans unreferenced directories on crash recovery.
-4. **WAL truncation safety:**
-   - `Wal::truncate(lsn)` is permitted only up to the `wal_checkpoint_lsn` durably committed in the global manifest along with its sealed segments and persisted `TombstoneSet`. Deletes of sealed vectors are never truncated before their tombstone state is durable in the manifest.
-5. **WAL replay without re-logging:**
-   - Recovery loads the committed manifest (or chosen checkpoint), validates persistent `Config` fields (`dimension`, `seal_threshold`, `branching_factor`, `merge_factor`, `metadata_size_cap`, `seed`), opens all referenced sealed segments, restores `TombstoneSet` and `Cascade`, and replays `(wal_checkpoint_lsn, tail]` through `CoreLsmIndex` without calling `Wal::append()`.
+   - Obsolete segment directories replaced by merge/vacuum (whether newly sealed, merged, or recovered) are never unlinked while any `LsmSnapshot` (`Segment`) or `SegmentRead` guard stays alive, nor while any retained checkpoint still references them.
+4. **WAL truncation & checkpoint safety:**
+   - Checkpoints and `Wal::truncate(lsn)` may never advance past `manifest.wal_checkpoint_lsn` (`index.durable_wal_lsn()`), preventing unsealed inserts or deletes from being skipped during recovery.
+   - `GlobalManifest` records `ReclaimedWatermark{id, wal_lsn}` entries (pruned once `wal_checkpoint_lsn` advances past them) so WAL replay skips deletes already incorporated into durable vacuum/merges while still supporting reinsertion and rejecting unknown corrupted deletes.
+5. **Non-destructive recovery & WAL replay without re-logging:**
+   - Failed recovery or checkpoint restoration rejects missing segments, config mismatches, truncated WAL history, or corrupt WAL records *before* deleting any committed segments or modifying `MANIFEST`.
 
 ---
 
@@ -41,7 +42,7 @@ All multi-byte integers are little-endian encoded via `vdb::binary` (`src/intern
 | ---: | ---: | --- | --- |
 | 0 | 8 | Magic | ASCII `V0IDLMNF` |
 | 8 | 4 | Version | `1` (unsupported versions return `failed_precondition`) |
-| 12 | 4 | Header size | `120` |
+| 12 | 4 | Header size | `128` |
 | 16 | 8 | Manifest generation | Strictly positive monotonic counter (`1, 2, ...`) |
 | 24 | 4 | `config.dimension` | Persistent |
 | 28 | 8 | `config.seal_threshold` | Persistent |
@@ -63,6 +64,8 @@ All multi-byte integers are little-endian encoded via `vdb::binary` (`src/intern
 | 108 | 4 | `tombstone_blob_size` | Byte length of embedded `V0IDBTMB` record (`>= 28`) |
 | 112 | 4 | `checkpoint_count` | Number of retained checkpoint metadata entries |
 | 116 | 4 | `obsolete_count` | Pending obsolete relative paths awaiting safe cleanup |
+| 120 | 4 | `reclaim_watermark_count` | Reclaimed delete LSN watermarks above `wal_checkpoint_lsn` |
+| 124 | 4 | Reserved header pad | Must be `0` |
 
 Followed immediately by:
 1. `segment_count` **Segment Records**:
@@ -73,7 +76,9 @@ Followed immediately by:
    - `u64 checkpoint_id`, `u64 manifest_generation`, `u64 wal_lsn`, `u32 path_len`, `char[path_len]`.
 4. `obsolete_count` **Obsolete Path Records**:
    - `u32 path_len`, `char[path_len]` (paths retired in manifest but pending snapshot-guard release).
-5. Trailing `u32 crc32c` over bytes `[0, size - 4)`.
+5. `reclaim_watermark_count` **Reclaimed Watermark Records**:
+   - `u64 id`, `u64 wal_lsn` (sorted by `id`; `wal_lsn > wal_checkpoint_lsn`).
+6. Trailing `u32 crc32c` over bytes `[0, size - 4)`.
 
 ### Validation Rules on Decode
 
