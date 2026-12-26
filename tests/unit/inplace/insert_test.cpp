@@ -139,7 +139,7 @@ TEST(InsertRouting, ReusesPaddedQueriesAndRoutesAgainstExportedLeaves) {
         const RoutingOptions options{mode, 16};
         ASSERT_TRUE(prepare_scratch(view, options, slots).ok());
         auto& slot = slots.front();
-        std::fill(slot.query.begin(), slot.query.end(), 255);
+        std::fill(slot.query.begin(), slot.query.end(), std::uint8_t{255});
         const std::array input{std::uint8_t{7}};
         ASSERT_TRUE(route_row(view, input, options, slot, result).ok());
         ASSERT_EQ(result.candidates.size(), 2u);

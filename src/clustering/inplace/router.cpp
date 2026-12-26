@@ -109,7 +109,7 @@ Status route_row(RoutingView view, VectorView input, const RoutingOptions& optio
         return {StatusCode::invalid_argument, "routing query or workspace shape mismatch"};
     }
     auto tail = std::copy(input.begin(), input.end(), slot.query.begin());
-    std::fill(tail, slot.query.end(), 0);
+    std::fill(tail, slot.query.end(), std::uint8_t{0});
     if (options.mode == RoutingMode::exhaustive || view.posting_count == 1) {
         out.reserve(leaves.rows);
         for (std::size_t p = 0; p < leaves.rows; ++p) {
