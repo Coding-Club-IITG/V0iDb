@@ -1,8 +1,11 @@
 #include "manifest.hpp"
+#include "internals/segment_store.hpp"
 #include "support/lsm_test_doubles.hpp"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -75,6 +78,10 @@ TEST_F(ManifestTest, EncodeDecodeRoundTripAndDeterministicOrder) {
         CheckpointEntry{1, 5, 60, "checkpoints/ckpt_1_5.vdbm"},
     };
     m.pending_obsolete_dirs = {"segments/seg_1", "segments/seg_2"};
+    m.reclaimed_watermarks = {
+        ReclaimedWatermark{200U, 150U},
+        ReclaimedWatermark{105U, 120U},
+    };
 
     auto encoded_or = encode_global_manifest(m);
     ASSERT_TRUE(encoded_or.ok()) << encoded_or.status().message();
@@ -96,6 +103,11 @@ TEST_F(ManifestTest, EncodeDecodeRoundTripAndDeterministicOrder) {
     ASSERT_EQ(d.checkpoints.size(), 1U);
     EXPECT_EQ(d.checkpoints[0].checkpoint_id, 1U);
     ASSERT_EQ(d.pending_obsolete_dirs.size(), 2U);
+    ASSERT_EQ(d.reclaimed_watermarks.size(), 2U);
+    EXPECT_EQ(d.reclaimed_watermarks[0].id, 105U);
+    EXPECT_EQ(d.reclaimed_watermarks[0].wal_lsn, 120U);
+    EXPECT_EQ(d.reclaimed_watermarks[1].id, 200U);
+    EXPECT_EQ(d.reclaimed_watermarks[1].wal_lsn, 150U);
 }
 
 TEST_F(ManifestTest, RejectsCorruptTruncatedTrailingAndUnsafePaths) {
@@ -169,6 +181,7 @@ TEST_F(ManifestTest, ConcurrentSealDoesNotResurrectMergeRetiredTombstones) {
     PersistenceCoordinatorOptions opts;
     opts.index_dir = dir_;
     opts.config = make_cfg();
+    opts.require_on_disk_segments = false;
     auto coord_or = PersistenceCoordinator::create(std::move(opts));
     ASSERT_TRUE(coord_or.ok()) << coord_or.status().message();
     auto coord = std::move(coord_or).value();
@@ -206,6 +219,7 @@ TEST_F(ManifestTest, FaultInjectionPreservesManifestAndDeferredRetirementDeletes
     PersistenceCoordinatorOptions opts;
     opts.index_dir = dir_;
     opts.config = make_cfg();
+    opts.require_on_disk_segments = false;
     auto coord = PersistenceCoordinator::create(std::move(opts)).value();
     const fs::path seg1_dir = coord->segment_path(1U);
     fs::create_directories(seg1_dir);
@@ -257,6 +271,7 @@ TEST_F(ManifestTest, ConcurrentSealsAndMergesSerializeCleanly) {
     PersistenceCoordinatorOptions opts;
     opts.index_dir = dir_;
     opts.config = make_cfg();
+    opts.require_on_disk_segments = false;
     auto coord = PersistenceCoordinator::create(std::move(opts)).value();
     std::atomic<bool> start{false};
 
@@ -273,7 +288,7 @@ TEST_F(ManifestTest, ConcurrentSealsAndMergesSerializeCleanly) {
         while (!start.load(std::memory_order_acquire)) {
         }
         for (int i = 0; i < 6; ++i) {
-            EXPECT_TRUE(coord->create_checkpoint(static_cast<Lsn>((i + 1) * 5)).ok());
+            EXPECT_TRUE(coord->create_checkpoint().ok());
         }
     });
 
@@ -285,6 +300,161 @@ TEST_F(ManifestTest, ConcurrentSealsAndMergesSerializeCleanly) {
     EXPECT_EQ(snap.segments.size(), 12U);
     EXPECT_LE(snap.checkpoints.size(), 4U);
     EXPECT_EQ(snap.generation, 1U + 12U + 6U);
+}
+
+StatusOr<std::shared_ptr<const Segment>> write_real_segment(const fs::path& dir, SegmentId id,
+                                                            std::uint32_t level,
+                                                            const Config& cfg,
+                                                            const std::vector<VecId>& ids) {
+    fs::create_directories(dir);
+    const std::uint32_t stride = test::compute_padded_stride(cfg.dimension);
+    const std::size_t n = ids.size();
+    std::vector<std::uint8_t> vec_buf(n * stride, 0U);
+    std::vector<RowId> owned(n);
+    std::vector<Blob> meta_blobs(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        owned[i] = static_cast<RowId>(i);
+        std::fill_n(vec_buf.begin() + static_cast<std::ptrdiff_t>(i * stride), cfg.dimension,
+                    static_cast<std::uint8_t>(ids[i]));
+    }
+    std::vector<float> centroid(stride, 0.0F);
+    std::array<std::uint64_t, 2> offsets{0U, static_cast<std::uint64_t>(n)};
+    std::array<std::uint64_t, 2> empty_offsets{0U, 0U};
+    std::array<float, 1> radii{0.0F};
+    std::array<routing::HierarchyLevelView, 1> h_levels{
+        routing::HierarchyLevelView{
+            .centroids = CentroidBlock{centroid, 1U, cfg.dimension, stride},
+            .owned_children = CsrView<NodeId>{empty_offsets, {}},
+            .overlap_children = CsrView<NodeId>{empty_offsets, {}},
+        },
+    };
+    vdb::segment_io::PostingDataView postings;
+    postings.vectors = VectorBlock{vec_buf, n, cfg.dimension, stride};
+    postings.ids = ids;
+    postings.owned = CsrView<RowId>{offsets, owned};
+    postings.overlap_rows = CsrView<RowId>{empty_offsets, {}};
+    postings.centroids = CentroidBlock{centroid, 1U, cfg.dimension, stride};
+    postings.radii = radii;
+    postings.rows_clustered = (level != 0U);
+
+    vdb::segment_io::SegmentWriteInput in{
+        .postings = postings,
+        .hierarchy = routing::HierarchyView{.levels = h_levels},
+        .metadata = meta_blobs,
+    };
+    vdb::segment_io::SegmentWriteOptions wopts{.id = id, .level = level, .config = cfg};
+    if (auto st = vdb::segment_io::write_segment(dir, in, wopts); !st.ok()) {
+        return st;
+    }
+    return vdb::segment_io::open_segment(dir);
+}
+
+TEST_F(ManifestTest, ProductionRejectsMissingFilesAndPostReplacePoisonsWithoutSubstring) {
+    PersistenceCoordinatorOptions opts;
+    opts.index_dir = dir_;
+    opts.config = make_cfg();
+    // Default require_on_disk_segments = true.
+    auto coord = PersistenceCoordinator::create(std::move(opts)).value();
+
+    auto fake_seg = std::make_shared<test::FakeImmutableSegment>(
+        1U, 8U, 32U, std::vector<test::StoredRow>{{1U, std::vector<std::uint8_t>(32, 1), {}}});
+    EXPECT_EQ(
+        coord->commit_seal(SealCommit{1U, fake_seg, 5U, 1U, nullptr}, "segments/seg_1").code(),
+        StatusCode::not_found);
+    EXPECT_TRUE(coord->manifest_snapshot().segments.empty());
+
+    // Seal a real verified segment on disk.
+    auto seg1_dir = coord->segment_path(1U);
+    auto seg1 = write_real_segment(seg1_dir, 1U, 0U, make_cfg(), {10U, 11U}).value();
+    auto seg1_tracked = coord->track_segment_lifetime(seg1, seg1_dir);
+    ASSERT_TRUE(
+        coord->commit_seal(SealCommit{1U, seg1_tracked, 5U, 2U, nullptr}, "segments/seg_1").ok());
+
+    // Unsafe checkpoint past durable wal_checkpoint_lsn must be rejected.
+    EXPECT_EQ(coord->create_checkpoint(6U).status().code(), StatusCode::failed_precondition);
+
+    // Prepare seg_2 on disk and simulate post-replace failure WITHOUT "after_replace" in message.
+    auto seg2_dir = coord->segment_path(2U);
+    auto seg2 = write_real_segment(seg2_dir, 2U, 1U, make_cfg(), {10U, 11U}).value();
+    coord->set_fault_hook([](std::string_view stage) -> Status {
+        if (stage == "after_replace") {
+            return {StatusCode::io_error, "simulated dir sync failure"};
+        }
+        return {};
+    });
+
+    MergePublishRequest mreq;
+    mreq.retired_input_ids = {1U};
+    mreq.replacement = GlobalSegmentEntry{2U, 1U, 2U, 2U, "segments/seg_2"};
+    const MergeCommitResult commit_res = coord->commit_merge_with_outcome(mreq);
+    EXPECT_EQ(commit_res.outcome, MergeOutcomeState::failed_after_commit);
+    EXPECT_EQ(commit_res.status.code(), StatusCode::io_error);
+    EXPECT_TRUE(coord->is_poisoned());
+
+    // Subsequent commits with stale state must be refused and on-disk MANIFEST stays advanced.
+    coord->set_fault_hook({});
+    EXPECT_EQ(
+        coord->commit_seal(SealCommit{3U, fake_seg, 9U, 1U, nullptr}, "segments/seg_3").code(),
+        StatusCode::io_error);
+    EXPECT_EQ(coord->create_checkpoint().status().code(), StatusCode::io_error);
+
+    auto disk_manifest =
+        decode_global_manifest(read_file_bytes(coord->manifest_path()).value()).value();
+    ASSERT_EQ(disk_manifest.segments.size(), 1U);
+    EXPECT_EQ(disk_manifest.segments[0].id, 2U);
+}
+
+TEST_F(ManifestTest, SegmentReadGuardAndRetainedCheckpointProtectSegmentDirectories) {
+    PersistenceCoordinatorOptions opts;
+    opts.index_dir = dir_;
+    opts.config = make_cfg();
+    opts.max_retained_checkpoints = 1U;
+    auto coord = PersistenceCoordinator::create(std::move(opts)).value();
+
+    const fs::path seg1_dir = coord->segment_path(1U);
+    auto seg1_raw = write_real_segment(seg1_dir, 1U, 0U, make_cfg(), {1U, 2U}).value();
+    auto seg1_tracked = coord->track_segment_lifetime(seg1_raw, seg1_dir);
+    seg1_raw.reset();
+    ASSERT_TRUE(
+        coord->commit_seal(SealCommit{1U, seg1_tracked, 2U, 2U, nullptr}, "segments/seg_1").ok());
+
+    // Hold a SegmentRead guard AFTER dropping the Segment handle and retiring seg_1 without ckpt.
+    auto read_guard = seg1_tracked->read().value();
+    const fs::path seg2_dir = coord->segment_path(2U);
+    auto seg2_raw = write_real_segment(seg2_dir, 2U, 1U, make_cfg(), {1U, 2U}).value();
+    auto seg2_tracked = coord->track_segment_lifetime(seg2_raw, seg2_dir);
+    seg2_raw.reset();
+
+    MergePublishRequest m1;
+    m1.retired_input_ids = {1U};
+    m1.replacement = GlobalSegmentEntry{2U, 1U, 2U, 2U, "segments/seg_2"};
+    ASSERT_TRUE(coord->commit_merge(m1).ok());
+
+    seg1_tracked.reset();
+    EXPECT_TRUE(fs::exists(seg1_dir)); // Read guard is still open!
+    read_guard.reset();
+    EXPECT_FALSE(fs::exists(seg1_dir)); // Deleted only once SegmentRead guard drops.
+
+    // Now test checkpoint directory protection: ckpt1 references seg_2.
+    auto ckpt1 = coord->create_checkpoint().value();
+    const fs::path seg3_dir = coord->segment_path(3U);
+    auto seg3_raw = write_real_segment(seg3_dir, 3U, 1U, make_cfg(), {1U, 2U}).value();
+    auto seg3_tracked = coord->track_segment_lifetime(seg3_raw, seg3_dir);
+    seg3_raw.reset();
+
+    MergePublishRequest m2;
+    m2.retired_input_ids = {2U};
+    m2.replacement = GlobalSegmentEntry{3U, 1U, 2U, 2U, "segments/seg_3"};
+    ASSERT_TRUE(coord->commit_merge(m2).ok());
+    seg2_tracked.reset();
+    EXPECT_TRUE(fs::exists(seg2_dir)); // Still protected by retained ckpt1!
+
+    // Taking ckpt2 evicts ckpt1 (retention = 1) and unprotects/deletes seg_2.
+    auto ckpt2 = coord->create_checkpoint().value();
+    (void)ckpt2;
+    EXPECT_FALSE(fs::exists(dir_ / ckpt1.relative_path));
+    EXPECT_FALSE(fs::exists(seg2_dir));
+    EXPECT_TRUE(fs::exists(seg3_dir));
 }
 
 } // namespace

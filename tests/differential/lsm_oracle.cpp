@@ -453,6 +453,7 @@ class LsmOracleTest : public testing::Test {
             ropts.background_pool = &bg;
             ropts.segment_builder = builder;
             ropts.segment_opener = seg_opener;
+            ropts.allow_virtual_segments_for_testing = true;
             ropts.on_seal_hook = [&](const SealCommit& c) -> Status {
                 segment_registry[c.segment_id] = c.segment;
                 return {};

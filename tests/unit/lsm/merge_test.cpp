@@ -343,6 +343,7 @@ TEST_F(MergeTest, BuilderFailureCleansStagingWithoutMutatingManifest) {
     PersistenceCoordinatorOptions coord_opts;
     coord_opts.index_dir = dir_;
     coord_opts.config = cfg;
+    coord_opts.require_on_disk_segments = false;
     auto coord = PersistenceCoordinator::create(std::move(coord_opts)).value();
     auto builder = std::make_shared<OnDiskSegmentBuilder>();
     test::ManualExecutor fg(true);
@@ -358,6 +359,7 @@ TEST_F(MergeTest, BuilderFailureCleansStagingWithoutMutatingManifest) {
     backend_opts.foreground_pool = &fg;
     backend_opts.background_pool = &bg;
     backend_opts.coordinator = coord;
+    backend_opts.require_on_disk_segments = false;
     auto backend = PersistentMergeBackend::create(std::move(backend_opts)).value();
     builder->fail_next();
 
@@ -370,6 +372,121 @@ TEST_F(MergeTest, BuilderFailureCleansStagingWithoutMutatingManifest) {
     EXPECT_EQ(res.state, MergeOutcomeState::failed_before_commit);
     EXPECT_EQ(coord->manifest_snapshot().segments.size(), 1U);
     EXPECT_TRUE(fs::is_empty(dir_ / "staging"));
+}
+
+TEST_F(MergeTest, ProductionBackendRejectsVirtualBuilderAndPreservesReplacementOnPostCommitFail) {
+    const Config cfg = make_cfg(8U);
+    PersistenceCoordinatorOptions coord_opts;
+    coord_opts.index_dir = dir_;
+    coord_opts.config = cfg;
+    auto coord = PersistenceCoordinator::create(std::move(coord_opts)).value();
+    test::ManualExecutor fg(true);
+    test::ManualExecutor bg(true);
+
+    // 1. Virtual FakeSegmentBuilder does not write on-disk files -> rejected before commit.
+    auto virtual_builder = std::make_shared<test::FakeSegmentBuilder>();
+    PersistentMergeBackendOptions vopts;
+    vopts.config = cfg;
+    vopts.builder = virtual_builder;
+    vopts.foreground_pool = &fg;
+    vopts.background_pool = &bg;
+    vopts.coordinator = coord;
+    auto vbackend = PersistentMergeBackend::create(std::move(vopts)).value();
+
+    auto seg_in = std::make_shared<test::FakeImmutableSegment>(
+        1U, 8U, 32U, std::vector<test::StoredRow>{make_row(1, 8, 5, "a")});
+    MergeTaskSpec vspec;
+    vspec.job_id = 1;
+    vspec.output_id = 2;
+    vspec.output_level = 1;
+    vspec.inputs = {{seg_in, 1U, 0U}};
+    const MergeTaskResult vres = vbackend->execute(vspec);
+    EXPECT_EQ(vres.state, MergeOutcomeState::failed_before_commit);
+    EXPECT_EQ(vres.status.code(), StatusCode::failed_precondition);
+    EXPECT_TRUE(fs::is_empty(dir_ / "staging"));
+
+    // 2. Post-replace fault without "after_replace" text preserves committed replacement segment.
+    auto disk_builder = std::make_shared<OnDiskSegmentBuilder>();
+    ExecutionContext exec{fg, bg};
+    BuildCounters bc;
+    const fs::path seg1_dir = coord->segment_path(1U);
+    fs::create_directories(seg1_dir);
+    auto rows1 = std::make_shared<std::vector<test::StoredRow>>(
+        std::vector<test::StoredRow>{make_row(10, 8, 7, "ok")});
+    test::FakeVectorStore vs1(8U, 32U, rows1);
+    test::FakeMetadataStore ms1(rows1);
+    auto built1 =
+        disk_builder->build(vs1, ms1, SegmentBuildOptions{cfg, 1U, 0U, seg1_dir}, exec, bc).value();
+    auto tracked1 = coord->track_segment_lifetime(std::move(built1), seg1_dir);
+    ASSERT_TRUE(
+        coord->commit_seal(SealCommit{1U, tracked1, 1U, 1U, nullptr}, "segments/seg_1").ok());
+
+    PersistentMergeBackendOptions dopts;
+    dopts.config = cfg;
+    dopts.builder = disk_builder;
+    dopts.foreground_pool = &fg;
+    dopts.background_pool = &bg;
+    dopts.coordinator = coord;
+    auto dbackend = PersistentMergeBackend::create(std::move(dopts)).value();
+
+    coord->set_fault_hook([](std::string_view stage) -> Status {
+        if (stage == "after_replace") {
+            return {StatusCode::io_error, "custom fsync error message"};
+        }
+        return {};
+    });
+
+    MergeTaskSpec dspec;
+    dspec.job_id = 2;
+    dspec.output_id = 2;
+    dspec.output_level = 1;
+    dspec.inputs = {{tracked1, 1U, 0U}};
+    const MergeTaskResult dres = dbackend->execute(dspec);
+    EXPECT_EQ(dres.state, MergeOutcomeState::failed_after_commit);
+    EXPECT_TRUE(fs::exists(coord->segment_path(2U) / "manifest.json"));
+    EXPECT_TRUE(coord->is_poisoned());
+}
+
+TEST_F(MergeTest, CompositeVectorStoreReusesAndBoundsNonContiguousScratchMemory) {
+    constexpr std::uint32_t dim = 8;
+    constexpr std::uint32_t stride = 32;
+    std::vector<test::StoredRow> rows1;
+    std::vector<test::StoredRow> rows2;
+    for (VecId id = 1; id <= 20; ++id) {
+        rows1.push_back(make_row(id, dim, static_cast<std::uint8_t>(id)));
+        rows2.push_back(make_row(100U + id, dim, static_cast<std::uint8_t>(id)));
+    }
+    auto guards = std::make_shared<std::vector<std::unique_ptr<SegmentRead>>>();
+    auto seg1 = std::make_shared<test::FakeImmutableSegment>(1U, dim, stride, std::move(rows1));
+    auto seg2 = std::make_shared<test::FakeImmutableSegment>(2U, dim, stride, std::move(rows2));
+    guards->push_back(seg1->read().value());
+    guards->push_back(seg2->read().value());
+
+    // Alternate rows from seg1 and seg2 so every 2-row block is non-contiguous.
+    auto refs = std::make_shared<std::vector<SurvivingRowRef>>();
+    for (RowId r = 0; r < 20; ++r) {
+        refs->push_back(SurvivingRowRef{0U, r, r + 1U});
+        refs->push_back(SurvivingRowRef{1U, r, 101U + r});
+    }
+
+    constexpr std::size_t kScratchBudget = 512U;
+    CompositeVectorStore store(dim, stride, guards, refs, kScratchBudget);
+
+    // Repeated lookups of the exact same (first, count) must hit cache (1 block allocated).
+    for (int i = 0; i < 20; ++i) {
+        auto blk = store.block(0U, 2U);
+        ASSERT_TRUE(blk.ok());
+        EXPECT_EQ(blk.value().rows, 2U);
+    }
+    EXPECT_EQ(store.cached_block_count(), 1U);
+
+    // Streaming across distinct non-contiguous blocks stays strictly within kScratchBudget.
+    for (RowId start = 0; start + 4U <= store.size(); start += 2U) {
+        auto blk = store.block(start, 4U);
+        ASSERT_TRUE(blk.ok());
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(blk.value().data.data()) % block_alignment, 0U);
+        EXPECT_LE(store.cached_scratch_bytes(), kScratchBudget);
+    }
 }
 
 } // namespace
