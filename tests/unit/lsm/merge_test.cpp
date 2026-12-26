@@ -1,5 +1,5 @@
-#include "merge.hpp"
 #include "internals/segment_store.hpp"
+#include "merge.hpp"
 #include "support/lsm_test_doubles.hpp"
 
 #include <gtest/gtest.h>
@@ -174,20 +174,18 @@ class MergeTest : public testing::Test {
 TEST_F(MergeTest, CompositeAdaptersZeroCopyContiguousAndAlignedGapBlocks) {
     constexpr std::uint32_t dim = 8;
     constexpr std::uint32_t stride = 32;
-    auto seg1 = std::make_shared<test::FakeImmutableSegment>(
-        1U, dim, stride,
-        std::vector<test::StoredRow>{
-            make_row(10, dim, 1, "m10"),
-            make_row(11, dim, 2, ""),
-            make_row(12, dim, 3, "m12"),
-            make_row(13, dim, 4, ""),
-        });
-    auto seg2 = std::make_shared<test::FakeImmutableSegment>(
-        2U, dim, stride,
-        std::vector<test::StoredRow>{
-            make_row(20, dim, 5, ""),
-            make_row(21, dim, 6, ""),
-        });
+    auto seg1 = std::make_shared<test::FakeImmutableSegment>(1U, dim, stride,
+                                                             std::vector<test::StoredRow>{
+                                                                 make_row(10, dim, 1, "m10"),
+                                                                 make_row(11, dim, 2, ""),
+                                                                 make_row(12, dim, 3, "m12"),
+                                                                 make_row(13, dim, 4, ""),
+                                                             });
+    auto seg2 = std::make_shared<test::FakeImmutableSegment>(2U, dim, stride,
+                                                             std::vector<test::StoredRow>{
+                                                                 make_row(20, dim, 5, ""),
+                                                                 make_row(21, dim, 6, ""),
+                                                             });
 
     TombstoneSet ts;
     ASSERT_TRUE(ts.add(11U).ok());
@@ -309,10 +307,10 @@ TEST_F(MergeTest, OnDiskMergePromotesSegmentAndMatchesDirectStaticBuild) {
     BuildCounters direct_c;
     const fs::path direct_dir = dir_ / "direct_ref";
     fs::create_directories(direct_dir);
-    auto direct_seg =
-        builder->build(direct_vs, direct_ms, SegmentBuildOptions{cfg, 99U, 1U, direct_dir}, exec,
-                       direct_c)
-            .value();
+    auto direct_seg = builder
+                          ->build(direct_vs, direct_ms,
+                                  SegmentBuildOptions{cfg, 99U, 1U, direct_dir}, exec, direct_c)
+                          .value();
 
     auto merged_read = res.replacement->read().value();
     auto direct_read = direct_seg->read().value();

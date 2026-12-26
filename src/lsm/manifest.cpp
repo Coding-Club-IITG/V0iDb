@@ -26,8 +26,7 @@ constexpr std::size_t kMaxRecentRetirements = 4096U;
 
 class ManifestFileAccess final : public vdb::segment_io::FileAccess {
   public:
-    StatusOr<std::unique_ptr<WritableFile>>
-    create_new(const std::filesystem::path& path) override {
+    StatusOr<std::unique_ptr<WritableFile>> create_new(const std::filesystem::path& path) override {
         return WritableFile::create_new(path);
     }
     StatusOr<std::unique_ptr<MappedFile>>
@@ -453,10 +452,9 @@ StatusOr<std::vector<std::byte>> encode_global_manifest(const GlobalManifest& ma
 
         // Canonicalize segment order by id for deterministic manifest output.
         std::vector<GlobalSegmentEntry> sorted_segments = manifest.segments;
-        std::sort(sorted_segments.begin(), sorted_segments.end(),
-                  [](const GlobalSegmentEntry& a, const GlobalSegmentEntry& b) {
-                      return a.id < b.id;
-                  });
+        std::sort(
+            sorted_segments.begin(), sorted_segments.end(),
+            [](const GlobalSegmentEntry& a, const GlobalSegmentEntry& b) { return a.id < b.id; });
         for (const auto& seg : sorted_segments) {
             if (auto st = w.push_u64(seg.id); !st.ok()) {
                 return st;
@@ -499,10 +497,9 @@ StatusOr<std::vector<std::byte>> encode_global_manifest(const GlobalManifest& ma
         }
 
         std::vector<ReclaimedWatermark> sorted_reclaimed = manifest.reclaimed_watermarks;
-        std::sort(sorted_reclaimed.begin(), sorted_reclaimed.end(),
-                  [](const ReclaimedWatermark& a, const ReclaimedWatermark& b) {
-                      return a.id < b.id;
-                  });
+        std::sort(
+            sorted_reclaimed.begin(), sorted_reclaimed.end(),
+            [](const ReclaimedWatermark& a, const ReclaimedWatermark& b) { return a.id < b.id; });
         for (const auto& wm : sorted_reclaimed) {
             if (auto st = w.push_u64(wm.id); !st.ok()) {
                 return st;
@@ -866,8 +863,7 @@ PersistenceCoordinator::create(PersistenceCoordinatorOptions options) {
     }
     std::filesystem::create_directories(options.index_dir / "segments", ec);
     if (ec) {
-        return Status{StatusCode::io_error,
-                      "failed to create segments directory: " + ec.message()};
+        return Status{StatusCode::io_error, "failed to create segments directory: " + ec.message()};
     }
     std::filesystem::create_directories(options.index_dir / "staging", ec);
     if (ec) {
@@ -1092,12 +1088,11 @@ Status PersistenceCoordinator::commit_seal(const SealCommit& commit, std::string
     });
     prune_deleted_obsolete_dirs_locked(next);
 
-    const std::uint64_t total_vecs = commit.segment
-                                         ? [&]() -> std::uint64_t {
+    const std::uint64_t total_vecs = commit.segment ? [&]() -> std::uint64_t {
         auto r = commit.segment->read();
         return r.ok() ? r.value()->vectors().size() : commit.live_vectors;
     }()
-                                         : commit.live_vectors;
+        : commit.live_vectors;
 
     auto existing =
         std::find_if(next.segments.begin(), next.segments.end(),
@@ -1190,9 +1185,9 @@ PersistenceCoordinator::commit_merge_with_outcome(const MergePublishRequest& req
             std::any_of(retained.begin(), retained.end(), [&](const GlobalSegmentEntry& e) {
                 return e.id == request.replacement->id;
             })) {
-            return {Status{StatusCode::already_exists,
-                           "replacement segment id collides in manifest"},
-                    MergeOutcomeState::failed_before_commit};
+            return {
+                Status{StatusCode::already_exists, "replacement segment id collides in manifest"},
+                MergeOutcomeState::failed_before_commit};
         }
         next.next_segment_id = std::max(next.next_segment_id, request.replacement->id + 1U);
         retained.push_back(*request.replacement);
@@ -1517,10 +1512,9 @@ PersistenceCoordinator::persist_manifest_locked(const GlobalManifest& next_manif
 void PersistenceCoordinator::latch_post_replace_poison_locked(
     const Status& status, const GlobalManifest& committed_manifest) {
     persistence_poisoned_ = true;
-    persistence_poison_status_ = status.ok()
-                                     ? Status{StatusCode::failed_precondition,
-                                              "manifest persistence diverged after replace"}
-                                     : status;
+    persistence_poison_status_ = status.ok() ? Status{StatusCode::failed_precondition,
+                                                      "manifest persistence diverged after replace"}
+                                             : status;
     // Keep in-memory generation/state at least as recent as what replaced MANIFEST on disk
     // while poisoning subsequent mutations so stale state can never overwrite disk.
     manifest_ = committed_manifest;
@@ -1533,8 +1527,8 @@ void PersistenceCoordinator::prune_deleted_obsolete_dirs_locked(GlobalManifest& 
     });
 }
 
-bool PersistenceCoordinator::is_protected_by_checkpoint_locked(
-    std::string_view relative_dir, std::uint64_t ignore_ckpt_id) const {
+bool PersistenceCoordinator::is_protected_by_checkpoint_locked(std::string_view relative_dir,
+                                                               std::uint64_t ignore_ckpt_id) const {
     for (const auto& ckpt : manifest_.checkpoints) {
         if (ckpt.checkpoint_id == ignore_ckpt_id) {
             continue;

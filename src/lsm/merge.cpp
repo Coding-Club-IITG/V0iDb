@@ -49,8 +49,7 @@ Status validate_segment_dir_cleanly_moved(const std::filesystem::path& staging_d
 
 class PlatformFileAccess final : public vdb::segment_io::FileAccess {
   public:
-    StatusOr<std::unique_ptr<WritableFile>>
-    create_new(const std::filesystem::path& path) override {
+    StatusOr<std::unique_ptr<WritableFile>> create_new(const std::filesystem::path& path) override {
         return WritableFile::create_new(path);
     }
     StatusOr<std::unique_ptr<MappedFile>>
@@ -223,9 +222,9 @@ StatusOr<Blob> CompositeMetadataStore::at(RowId row) const {
     return (*guards_)[ref.guard_index]->metadata().at(ref.local_row);
 }
 
-StatusOr<CompositeMergeView>
-CompositeMergeView::create(std::span<const MergeInputSegment> inputs, const Tombstones* tombstones,
-                           std::uint32_t expected_dimension) {
+StatusOr<CompositeMergeView> CompositeMergeView::create(std::span<const MergeInputSegment> inputs,
+                                                        const Tombstones* tombstones,
+                                                        std::uint32_t expected_dimension) {
     if (inputs.empty()) {
         return Status{StatusCode::invalid_argument, "merge requires at least one input segment"};
     }
@@ -263,8 +262,7 @@ CompositeMergeView::create(std::span<const MergeInputSegment> inputs, const Tomb
                               "merge input dimension or stride mismatch"};
             }
             if (vecs.size() > std::numeric_limits<RowId>::max()) {
-                return Status{StatusCode::invalid_argument,
-                              "merge input row count exceeds RowId"};
+                return Status{StatusCode::invalid_argument, "merge input row count exceeds RowId"};
             }
 
             const auto guard_idx = static_cast<std::uint32_t>(idx);
@@ -306,11 +304,10 @@ CompositeMergeView::create(std::span<const MergeInputSegment> inputs, const Tomb
 
         const std::uint64_t total_surviving = surviving_rows->size();
         const MetadataEncoding meta_mode =
-            metadata_populated == 0U
-                ? MetadataEncoding::none
-                : (metadata_populated >= total_surviving - metadata_populated
-                       ? MetadataEncoding::dense
-                       : MetadataEncoding::sparse);
+            metadata_populated == 0U ? MetadataEncoding::none
+                                     : (metadata_populated >= total_surviving - metadata_populated
+                                            ? MetadataEncoding::dense
+                                            : MetadataEncoding::sparse);
 
         CompositeMergeView view;
         view.surviving_count = total_surviving;
@@ -347,8 +344,8 @@ PersistentMergeBackend::create(PersistentMergeBackendOptions options) {
 
 MergeTaskResult PersistentMergeBackend::execute(const MergeTaskSpec& spec) {
     MergeTaskResult result;
-    auto view_or = CompositeMergeView::create(spec.inputs, spec.tombstones.get(),
-                                              options_.config.dimension);
+    auto view_or =
+        CompositeMergeView::create(spec.inputs, spec.tombstones.get(), options_.config.dimension);
     if (!view_or.ok()) {
         result.state = MergeOutcomeState::failed_before_commit;
         result.status = view_or.status();
@@ -408,8 +405,8 @@ MergeTaskResult PersistentMergeBackend::execute(const MergeTaskSpec& spec) {
 
     ExecutionContext exec{*options_.foreground_pool, *options_.background_pool};
     BuildCounters build_counters;
-    auto built_or = options_.builder->build(*view.vectors, *view.metadata, build_opts, exec,
-                                            build_counters);
+    auto built_or =
+        options_.builder->build(*view.vectors, *view.metadata, build_opts, exec, build_counters);
     if (!built_or.ok()) {
         cleanup_dir(staging_dir);
         result.state = MergeOutcomeState::failed_before_commit;
@@ -426,8 +423,7 @@ MergeTaskResult PersistentMergeBackend::execute(const MergeTaskSpec& spec) {
     }
 
     const std::filesystem::path final_dir = options_.coordinator->segment_path(spec.output_id);
-    const bool has_on_disk_segment =
-        std::filesystem::exists(staging_dir / "manifest.json", dir_ec);
+    const bool has_on_disk_segment = std::filesystem::exists(staging_dir / "manifest.json", dir_ec);
     std::filesystem::path tracked_dir;
 
     if (has_on_disk_segment) {

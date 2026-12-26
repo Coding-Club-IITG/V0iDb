@@ -14,8 +14,7 @@ namespace {
 
 class RecoveryFileAccess final : public vdb::segment_io::FileAccess {
   public:
-    StatusOr<std::unique_ptr<WritableFile>>
-    create_new(const std::filesystem::path& path) override {
+    StatusOr<std::unique_ptr<WritableFile>> create_new(const std::filesystem::path& path) override {
         return WritableFile::create_new(path);
     }
     StatusOr<std::unique_ptr<MappedFile>>
@@ -55,9 +54,10 @@ StatusOr<std::vector<VecId>> extract_tombstone_ids(const TombstoneSet& set) {
 
 } // namespace
 
-StatusOr<std::size_t> cleanup_orphaned_storage(
-    const std::filesystem::path& index_dir, const GlobalManifest& committed_manifest,
-    std::span<const std::string> protected_relative_dirs) {
+StatusOr<std::size_t>
+cleanup_orphaned_storage(const std::filesystem::path& index_dir,
+                         const GlobalManifest& committed_manifest,
+                         std::span<const std::string> protected_relative_dirs) {
     std::size_t cleaned = 0;
     std::error_code ec;
 
@@ -287,8 +287,7 @@ StatusOr<RecoveredIndex> recover_lsm_index(RecoveryOptions options) {
             return Status{StatusCode::corrupt_data,
                           "opened segment id mismatch against global manifest"};
         }
-        const std::filesystem::path tracked_path =
-            require_disk ? seg_dir : std::filesystem::path{};
+        const std::filesystem::path tracked_path = require_disk ? seg_dir : std::filesystem::path{};
         opened = coordinator->track_segment_lifetime(std::move(opened), tracked_path);
 
         auto phys_or = read_segment_physical_ids(*opened);
@@ -320,21 +319,20 @@ StatusOr<RecoveredIndex> recover_lsm_index(RecoveryOptions options) {
     hooks.begin_seal_token = [coordinator]() -> std::uint64_t {
         return coordinator->begin_seal().generation_at_start;
     };
-    hooks.seal_persistence_with_token = [coordinator, on_seal_hook](
-                                            const SealCommit& commit,
-                                            std::uint64_t seal_token) -> Status {
+    hooks.seal_persistence_with_token =
+        [coordinator, on_seal_hook](const SealCommit& commit, std::uint64_t seal_token) -> Status {
         if (on_seal_hook) {
             if (auto st = on_seal_hook(commit); !st.ok()) {
                 return st;
             }
         }
-        return coordinator->commit_seal(commit,
-                                        coordinator->segment_relative_dir(commit.segment_id),
-                                        SealToken{seal_token});
+        return coordinator->commit_seal(
+            commit, coordinator->segment_relative_dir(commit.segment_id), SealToken{seal_token});
     };
-    hooks.seal_segment_tracker = [coordinator, require_disk](
-                                     SegmentId id, std::shared_ptr<const Segment> sealed)
-        -> StatusOr<std::shared_ptr<const Segment>> {
+    hooks.seal_segment_tracker =
+        [coordinator, require_disk](
+            SegmentId id,
+            std::shared_ptr<const Segment> sealed) -> StatusOr<std::shared_ptr<const Segment>> {
         const std::filesystem::path tracked_dir =
             require_disk ? coordinator->segment_path(id) : std::filesystem::path{};
         return coordinator->track_segment_lifetime(std::move(sealed), tracked_dir);

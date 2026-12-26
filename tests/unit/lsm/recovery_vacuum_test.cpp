@@ -1,5 +1,5 @@
-#include "recovery.hpp"
 #include "internals/segment_store.hpp"
+#include "recovery.hpp"
 #include "support/lsm_test_doubles.hpp"
 #include "vacuum.hpp"
 
@@ -31,9 +31,8 @@ class RecoveryVacuumTest : public testing::Test {
     void SetUp() override {
         static std::atomic<std::uint64_t> counter{0};
         const auto* info = testing::UnitTest::GetInstance()->current_test_info();
-        dir_ = fs::temp_directory_path() /
-               ("vdb_lsm_recovery_test_" + std::string(info->name()) + "_" +
-                std::to_string(counter.fetch_add(1U)));
+        dir_ = fs::temp_directory_path() / ("vdb_lsm_recovery_test_" + std::string(info->name()) +
+                                            "_" + std::to_string(counter.fetch_add(1U)));
         fs::create_directories(dir_);
     }
 
@@ -450,9 +449,9 @@ TEST_F(RecoveryVacuumTest, EmptyReplacementVacuumAndPostCommitPoisonAndWalTrunca
     ASSERT_TRUE(index->shutdown(true).ok());
 }
 
-StatusOr<std::shared_ptr<const Segment>>
-build_on_disk_segment(const VectorStore& vectors, const MetadataStore& metadata,
-                    const SegmentBuildOptions& options) {
+StatusOr<std::shared_ptr<const Segment>> build_on_disk_segment(const VectorStore& vectors,
+                                                               const MetadataStore& metadata,
+                                                               const SegmentBuildOptions& options) {
     const std::uint64_t n = vectors.size();
     if (n == 0U) {
         return Status{StatusCode::invalid_argument, "cannot build empty on-disk segment"};
@@ -754,8 +753,8 @@ TEST_F(RecoveryVacuumTest, ConcurrentSealDuringMergeCommitToPublishWindowPreserv
         return coord->commit_seal(c, coord->segment_relative_dir(c.segment_id), SealToken{tok});
     };
     hooks.seal_segment_tracker =
-        [coord](SegmentId id, std::shared_ptr<const Segment> seg)
-        -> StatusOr<std::shared_ptr<const Segment>> {
+        [coord](SegmentId id,
+                std::shared_ptr<const Segment> seg) -> StatusOr<std::shared_ptr<const Segment>> {
         return coord->track_segment_lifetime(std::move(seg), coord->segment_path(id));
     };
     hooks.on_merge_published = [coord](MergeJobId job_id) {
@@ -851,11 +850,10 @@ TEST_F(RecoveryVacuumTest, UnsafeCheckpointFailedRestoreNonDestructiveAndNewSeal
 
         // Insert unsealed vector 99 (LSN 3): unsafe checkpoint at last_wal_lsn MUST fail!
         ASSERT_TRUE(rec.index->insert(vec_for(99), 99U, meta_for("v99")).ok());
-        EXPECT_EQ(
-            create_durable_checkpoint(*rec.coordinator, *wal, rec.index->last_wal_lsn(), true)
-                .status()
-                .code(),
-            StatusCode::failed_precondition);
+        EXPECT_EQ(create_durable_checkpoint(*rec.coordinator, *wal, rec.index->last_wal_lsn(), true)
+                      .status()
+                      .code(),
+                  StatusCode::failed_precondition);
         EXPECT_EQ(wal->truncated_through(), 2U);
 
         // Seal seg_2 (LSN 4) -> WAL is now truncated through 4 (> ckpt1.wal_lsn = 2).
@@ -919,10 +917,9 @@ TEST_F(RecoveryVacuumTest, UnsafeCheckpointFailedRestoreNonDestructiveAndNewSeal
     }
     ASSERT_NE(seg2_read, nullptr);
     ASSERT_TRUE(final_rec.index->remove(4U).ok());
-    ASSERT_EQ(
-        run_vacuum_pass(*final_rec.index, {.deletion_threshold = 0.5, .max_jobs_per_pass = 1})
-            .value(),
-        1U);
+    ASSERT_EQ(run_vacuum_pass(*final_rec.index, {.deletion_threshold = 0.5, .max_jobs_per_pass = 1})
+                  .value(),
+              1U);
     EXPECT_TRUE(fs::exists(dir_ / "segments" / "seg_2"));
     seg2_read.reset();
     EXPECT_FALSE(fs::exists(dir_ / "segments" / "seg_2"));

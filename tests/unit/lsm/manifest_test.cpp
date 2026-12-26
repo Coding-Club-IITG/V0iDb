@@ -1,5 +1,5 @@
-#include "manifest.hpp"
 #include "internals/segment_store.hpp"
+#include "manifest.hpp"
 #include "support/lsm_test_doubles.hpp"
 
 #include <gtest/gtest.h>
@@ -303,8 +303,7 @@ TEST_F(ManifestTest, ConcurrentSealsAndMergesSerializeCleanly) {
 }
 
 StatusOr<std::shared_ptr<const Segment>> write_real_segment(const fs::path& dir, SegmentId id,
-                                                            std::uint32_t level,
-                                                            const Config& cfg,
+                                                            std::uint32_t level, const Config& cfg,
                                                             const std::vector<VecId>& ids) {
     fs::create_directories(dir);
     const std::uint32_t stride = test::compute_padded_stride(cfg.dimension);

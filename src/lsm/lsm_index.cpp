@@ -171,7 +171,7 @@ CoreLsmIndex::~CoreLsmIndex() {
 }
 
 StatusOr<std::unique_ptr<CoreLsmIndex>> CoreLsmIndex::create(CoreLsmDependencies dependencies,
-                                                              CoreLsmPersistenceHooks hooks) {
+                                                             CoreLsmPersistenceHooks hooks) {
     if (auto status = validate_config_local(dependencies.config); !status.ok()) {
         return status;
     }
@@ -229,8 +229,8 @@ StatusOr<std::unique_ptr<CoreLsmIndex>> CoreLsmIndex::create(CoreLsmDependencies
 }
 
 StatusOr<std::unique_ptr<CoreLsmIndex>> CoreLsmIndex::restore(CoreLsmDependencies dependencies,
-                                                               CoreLsmRestoreState recovered,
-                                                               CoreLsmPersistenceHooks hooks) {
+                                                              CoreLsmRestoreState recovered,
+                                                              CoreLsmPersistenceHooks hooks) {
     if (auto status = validate_config_local(dependencies.config); !status.ok()) {
         return status;
     }
@@ -471,8 +471,7 @@ Status CoreLsmIndex::apply_insert_to_active(VectorView vector, VecId id, Blob me
             return {StatusCode::failed_precondition, "no active segment available"};
         }
         if (state_->id_owner.contains(id)) {
-            return {StatusCode::already_exists,
-                    "vector id already present: " + std::to_string(id)};
+            return {StatusCode::already_exists, "vector id already present: " + std::to_string(id)};
         }
         active = state_->active_segment;
     }
@@ -560,9 +559,8 @@ Status CoreLsmIndex::seal_active_segment() {
         return err;
     }
 
-    const bool has_seal_persist =
-        static_cast<bool>(state_->hooks.seal_persistence_with_token) ||
-        static_cast<bool>(state_->seal_persistence);
+    const bool has_seal_persist = static_cast<bool>(state_->hooks.seal_persistence_with_token) ||
+                                  static_cast<bool>(state_->seal_persistence);
     bool truncate_safe = false;
     if (has_seal_persist) {
         if (sealed_through_lsn > 0) {
@@ -619,9 +617,8 @@ Status CoreLsmIndex::seal_active_segment() {
 
         if (has_seal_persist) {
             state_->durable_wal_lsn = std::max(state_->durable_wal_lsn, sealed_through_lsn);
-            std::erase_if(state_->reclaimed_watermarks, [&](const auto& kv) {
-                return kv.second <= state_->durable_wal_lsn;
-            });
+            std::erase_if(state_->reclaimed_watermarks,
+                          [&](const auto& kv) { return kv.second <= state_->durable_wal_lsn; });
         }
 
         SealedSegmentRecord rec;
@@ -1085,7 +1082,7 @@ Status CoreLsmIndex::schedule_vacuum(SegmentId segment_id) {
 }
 
 StatusOr<bool> CoreLsmIndex::submit_reserved_job(const std::shared_ptr<CoreState>& state,
-                                                   MergeTaskSpec spec) {
+                                                 MergeTaskSpec spec) {
     // Ensures active_submissions and the reservation are cleaned up if submit() throws.
     struct SubmissionCleanup {
         const std::shared_ptr<CoreState>& state;

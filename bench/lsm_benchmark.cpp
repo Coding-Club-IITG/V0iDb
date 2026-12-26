@@ -354,17 +354,14 @@ void BM_CompositeMergeZeroCopy(benchmark::State& state) {
         }
         auto seg = std::make_shared<vdb::lsm::test::FakeImmutableSegment>(
             static_cast<vdb::SegmentId>(s + 1U), dim, stride, std::move(rows));
-        inputs.push_back(
-            vdb::lsm::MergeInputSegment{seg, static_cast<vdb::SegmentId>(s + 1U), 0U});
+        inputs.push_back(vdb::lsm::MergeInputSegment{seg, static_cast<vdb::SegmentId>(s + 1U), 0U});
     }
     auto tomb_snap = tombstones.snapshot().value();
-    const std::size_t expected_surviving =
-        input_count * (rows_per_seg - (rows_per_seg + 3U) / 4U);
+    const std::size_t expected_surviving = input_count * (rows_per_seg - (rows_per_seg + 3U) / 4U);
 
     for (auto _ : state) {
         (void)_;
-        auto view_or =
-            vdb::lsm::CompositeMergeView::create(inputs, tomb_snap.get(), dim);
+        auto view_or = vdb::lsm::CompositeMergeView::create(inputs, tomb_snap.get(), dim);
         if (!view_or.ok() || view_or.value().surviving_count != expected_surviving) {
             state.SkipWithError("CompositeMergeView validation failed");
             return;
