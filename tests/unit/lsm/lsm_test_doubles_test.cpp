@@ -394,9 +394,62 @@ TEST(LsmTestDoublesTest, FakeMutableSegmentRejectsZeroDimensionAndDuplicateBatch
     const std::vector<VecId> dup_ids = {7U, 7U};
     EXPECT_EQ(seg.insert_batch(dup_vecs, dup_ids, {}, counters).code(),
               StatusCode::invalid_argument);
-    auto read_or = seg.read();
-    ASSERT_TRUE(read_or.ok());
-    EXPECT_EQ(read_or.value()->vectors().size(), 0U);
+    {
+        auto read_or = seg.read();
+        ASSERT_TRUE(read_or.ok());
+        EXPECT_EQ(read_or.value()->vectors().size(), 0U);
+    }
+
+    // Existing physical ID must be rejected by both insert and insert_batch without partial write.
+    const std::vector<std::uint8_t> v1 = {1, 2, 3, 4};
+    ASSERT_TRUE(seg.insert(v1, 7U, {}, counters).ok());
+    EXPECT_EQ(seg.insert(v1, 7U, {}, counters).code(), StatusCode::already_exists);
+    EXPECT_EQ(seg.insert_batch(dup_vecs, std::vector<VecId>{8U, 7U}, {}, counters).code(),
+              StatusCode::already_exists);
+    {
+        auto read_after = seg.read();
+        ASSERT_TRUE(read_after.ok());
+        EXPECT_EQ(read_after.value()->vectors().size(), 1U);
+    }
+}
+
+TEST(LsmTestDoublesTest, MergeBackendsRejectEmptyInputsAndDuplicateIdsAndWalRejectsFutureLsn) {
+    Config cfg;
+    cfg.dimension = 4;
+    cfg.seal_threshold = 2;
+    cfg.durability = Durability::sync_on_write;
+    cfg.backpressure = Backpressure::reject_inserts;
+
+    ManualExecutor fg(true);
+    ManualExecutor bg(true);
+    auto builder = std::make_shared<FakeSegmentBuilder>();
+    BuilderMergeBackend builder_backend(cfg, builder, fg, bg);
+    FakeMergeBackend fake_backend(4U);
+
+    MergeTaskSpec empty_spec;
+    empty_spec.job_id = 1;
+    empty_spec.output_id = 10;
+    empty_spec.output_level = 1;
+    EXPECT_EQ(builder_backend.execute(empty_spec).status.code(), StatusCode::invalid_argument);
+    EXPECT_EQ(fake_backend.execute(empty_spec).status.code(), StatusCode::invalid_argument);
+
+    StoredRow row;
+    row.id = 42U;
+    row.vec.assign(32U, 5U);
+    auto seg1 = std::make_shared<FakeImmutableSegment>(1U, 4U, 32U, std::vector<StoredRow>{row});
+    auto seg2 = std::make_shared<FakeImmutableSegment>(2U, 4U, 32U, std::vector<StoredRow>{row});
+    MergeTaskSpec dup_spec;
+    dup_spec.job_id = 2;
+    dup_spec.output_id = 11;
+    dup_spec.output_level = 1;
+    dup_spec.inputs.push_back(MergeInputSegment{seg1, 1U, 0U});
+    dup_spec.inputs.push_back(MergeInputSegment{seg2, 2U, 0U});
+    EXPECT_EQ(builder_backend.execute(dup_spec).status.code(), StatusCode::corrupt_data);
+    EXPECT_EQ(fake_backend.execute(dup_spec).status.code(), StatusCode::corrupt_data);
+
+    FakeWal wal;
+    EXPECT_EQ(wal.flush(1U).code(), StatusCode::invalid_argument);
+    EXPECT_EQ(wal.truncate(1U).code(), StatusCode::invalid_argument);
 }
 
 } // namespace
