@@ -18,6 +18,7 @@ target_link_libraries(vdb_inplace
         vdb_sanitizers
         vdb::formats
     PRIVATE
+        vdb::api
         vdb_build_options
 )
 

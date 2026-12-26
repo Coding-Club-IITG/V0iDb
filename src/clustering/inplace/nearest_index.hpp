@@ -36,6 +36,11 @@ struct NearestDelta {
     bool add = false;
 };
 
+// Monotonic insertion only. The caller has checked the tail and reserved a slot.
+inline void nearest_index_append_prepared(Posting& posting, RowId row) noexcept {
+    posting.nearest_of.push_back(row);
+}
+
 // Registers `row` in R[nearest]. Uses an O(1) append fast path when `row` is
 // strictly greater than the current tail (the normal monotonic insert path),
 // and falls back to a sorted insert otherwise.

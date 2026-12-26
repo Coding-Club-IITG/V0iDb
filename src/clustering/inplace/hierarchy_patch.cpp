@@ -296,13 +296,20 @@ void hierarchy_init(ActiveState& s, PostingId first) {
 }
 
 void hierarchy_on_split(ActiveState& s, PostingId a, PostingId b, Counters& counters) {
+    hierarchy_on_split(s, a, b, s.postings[a].centroid, s.postings[b].centroid, s.posting_count(),
+                       counters);
+}
+
+void hierarchy_on_split(ActiveState& s, PostingId a, PostingId b,
+                        const std::vector<float>& center_a, const std::vector<float>& center_b,
+                        std::size_t count, Counters& counters) {
     Hierarchy& h = s.hierarchy;
-    if (h.leaf_of.size() < s.posting_count()) {
-        h.leaf_of.resize(s.posting_count(), invalid_node);
+    if (h.leaf_of.size() < count) {
+        h.leaf_of.resize(count, invalid_node);
     }
     const NodeId la = h.leaf_of[a];
-    h.nodes[la].centroid = s.postings[a].centroid;
-    const NodeId lb = new_node(h, 0, s.postings[b].centroid, b);
+    h.nodes[la].centroid = center_a;
+    const NodeId lb = new_node(h, 0, center_b, b);
     h.leaf_of[b] = lb;
 
     detach(h, la);

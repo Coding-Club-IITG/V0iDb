@@ -1,4 +1,5 @@
 #include "nearest_index.hpp"
+#include "split_stage.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -99,8 +100,8 @@ StatusOr<std::vector<RowId>> nearest_index_take(ActiveState& state, PostingId po
     return extracted;
 }
 
-Status nearest_index_apply_deltas(ActiveState& state, std::vector<NearestDelta>& deltas) {
-    const std::size_t k = state.posting_count();
+template <typename Access>
+static Status merge_deltas(std::size_t k, std::vector<NearestDelta>& deltas, Access list_for) {
     for (const NearestDelta& d : deltas) {
         if (d.posting >= k) {
             return bad_posting("apply_deltas", d.posting);
@@ -123,7 +124,7 @@ Status nearest_index_apply_deltas(ActiveState& state, std::vector<NearestDelta>&
         while (e < deltas.size() && deltas[e].posting == p) {
             ++e;
         }
-        auto& list = state.postings[p].nearest_of;
+        auto& list = list_for(p);
         merged.clear();
         merged.reserve(list.size() + (e - g));
 
@@ -158,6 +159,16 @@ Status nearest_index_apply_deltas(ActiveState& state, std::vector<NearestDelta>&
         g = e;
     }
     return {};
+}
+
+Status nearest_index_apply_deltas(ActiveState& state, std::vector<NearestDelta>& deltas) {
+    return merge_deltas(state.posting_count(), deltas,
+                        [&](PostingId p) -> auto& { return state.postings[p].nearest_of; });
+}
+
+Status nearest_index_apply_deltas(SplitStage& stage, std::vector<NearestDelta>& deltas) {
+    return merge_deltas(stage.posting_count(), deltas,
+                        [&](PostingId p) -> auto& { return stage.edit(p).nearest_of; });
 }
 
 Status nearest_index_rebuild(ActiveState& state) {
