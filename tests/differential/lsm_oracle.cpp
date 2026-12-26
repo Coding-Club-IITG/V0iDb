@@ -1,14 +1,18 @@
 #include "cascade.hpp"
 #include "lsm_index.hpp"
+#include "recovery.hpp"
 #include "support/lsm_test_doubles.hpp"
+#include "vacuum.hpp"
 
 #include "vdb/lsm.hpp"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -27,6 +31,8 @@ constexpr std::uint8_t kOpRemove = 2;
 constexpr std::uint8_t kOpDrainOne = 3;
 constexpr std::uint8_t kOpDrainAll = 4;
 constexpr std::uint8_t kOpCheckpoint = 5;
+constexpr std::uint8_t kOpVacuum = 6;
+constexpr std::uint8_t kOpCrashReopen = 7;
 constexpr std::uint32_t kWorkloadDim = 8;
 
 std::uint64_t read_uint(std::istream& input, unsigned bytes) {
@@ -91,6 +97,7 @@ struct WorkloadOp {
     VecId id = 0;
     std::uint8_t seed_byte = 0;
     std::uint8_t meta_len = 0;
+    std::uint32_t vacuum_threshold_pct = 0;
     std::uint32_t query_budget = 0;
     std::uint32_t expected_sealed_count = 0;
     std::uint32_t expected_active_live = 0;
@@ -132,15 +139,17 @@ class LsmOracleTest : public testing::Test {
 
         char tag[8]{};
         input.read(tag, 8);
-        ASSERT_EQ(std::string(tag, 8), "VDBLSM01");
+        ASSERT_EQ(std::string(tag, 8), "VDBLSM02");
         ASSERT_EQ(read_uint(input, 8), 20261225ULL);
 
         const auto query_count = static_cast<std::uint32_t>(read_uint(input, 4));
         const auto cascade_count = static_cast<std::uint32_t>(read_uint(input, 4));
         const auto workload_count = static_cast<std::uint32_t>(read_uint(input, 4));
+        const auto recovery_count = static_cast<std::uint32_t>(read_uint(input, 4));
         ASSERT_GT(query_count, 0U);
         ASSERT_GT(cascade_count, 0U);
         ASSERT_GT(workload_count, 0U);
+        ASSERT_GT(recovery_count, 0U);
 
         query_cases_.reserve(query_count);
         for (std::uint32_t c = 0; c < query_count; ++c) {
@@ -195,53 +204,148 @@ class LsmOracleTest : public testing::Test {
             cascade_traces_.push_back(std::move(trace));
         }
 
-        workloads_.reserve(workload_count);
-        for (std::uint32_t w = 0; w < workload_count; ++w) {
-            WorkloadSpec wl;
-            wl.merge_factor = static_cast<std::uint32_t>(read_uint(input, 4));
-            wl.seal_threshold = read_uint(input, 8);
-            wl.max_pending_merges = static_cast<std::uint32_t>(read_uint(input, 4));
-            const auto op_count = static_cast<std::uint32_t>(read_uint(input, 4));
-            wl.ops.reserve(op_count);
-            for (std::uint32_t o = 0; o < op_count; ++o) {
-                WorkloadOp op;
-                op.kind = static_cast<std::uint8_t>(read_uint(input, 1));
-                if (op.kind == kOpInsert) {
-                    op.id = read_uint(input, 8);
-                    op.seed_byte = static_cast<std::uint8_t>(read_uint(input, 1));
-                    op.meta_len = static_cast<std::uint8_t>(read_uint(input, 1));
-                } else if (op.kind == kOpRemove) {
-                    op.id = read_uint(input, 8);
-                } else if (op.kind == kOpCheckpoint) {
-                    op.query_budget = static_cast<std::uint32_t>(read_uint(input, 4));
-                    const auto live_cnt = static_cast<std::uint32_t>(read_uint(input, 4));
-                    const auto tomb_cnt = static_cast<std::uint32_t>(read_uint(input, 4));
-                    op.expected_sealed_count = static_cast<std::uint32_t>(read_uint(input, 4));
-                    op.expected_active_live = static_cast<std::uint32_t>(read_uint(input, 4));
-                    const auto alloc_cnt = static_cast<std::uint32_t>(read_uint(input, 4));
-                    op.expected_live_ids.reserve(live_cnt);
-                    for (std::uint32_t i = 0; i < live_cnt; ++i) {
-                        op.expected_live_ids.push_back(read_uint(input, 8));
+        auto read_workloads = [&](std::uint32_t count, std::vector<WorkloadSpec>& out) {
+            out.reserve(count);
+            for (std::uint32_t w = 0; w < count; ++w) {
+                WorkloadSpec wl;
+                wl.merge_factor = static_cast<std::uint32_t>(read_uint(input, 4));
+                wl.seal_threshold = read_uint(input, 8);
+                wl.max_pending_merges = static_cast<std::uint32_t>(read_uint(input, 4));
+                const auto op_count = static_cast<std::uint32_t>(read_uint(input, 4));
+                wl.ops.reserve(op_count);
+                for (std::uint32_t o = 0; o < op_count; ++o) {
+                    WorkloadOp op;
+                    op.kind = static_cast<std::uint8_t>(read_uint(input, 1));
+                    if (op.kind == kOpInsert) {
+                        op.id = read_uint(input, 8);
+                        op.seed_byte = static_cast<std::uint8_t>(read_uint(input, 1));
+                        op.meta_len = static_cast<std::uint8_t>(read_uint(input, 1));
+                    } else if (op.kind == kOpRemove) {
+                        op.id = read_uint(input, 8);
+                    } else if (op.kind == kOpVacuum) {
+                        op.vacuum_threshold_pct = static_cast<std::uint32_t>(read_uint(input, 4));
+                    } else if (op.kind == kOpCheckpoint) {
+                        op.query_budget = static_cast<std::uint32_t>(read_uint(input, 4));
+                        const auto live_cnt = static_cast<std::uint32_t>(read_uint(input, 4));
+                        const auto tomb_cnt = static_cast<std::uint32_t>(read_uint(input, 4));
+                        op.expected_sealed_count = static_cast<std::uint32_t>(read_uint(input, 4));
+                        op.expected_active_live = static_cast<std::uint32_t>(read_uint(input, 4));
+                        const auto alloc_cnt = static_cast<std::uint32_t>(read_uint(input, 4));
+                        op.expected_live_ids.reserve(live_cnt);
+                        for (std::uint32_t i = 0; i < live_cnt; ++i) {
+                            op.expected_live_ids.push_back(read_uint(input, 8));
+                        }
+                        op.expected_tombstone_ids.reserve(tomb_cnt);
+                        for (std::uint32_t i = 0; i < tomb_cnt; ++i) {
+                            op.expected_tombstone_ids.push_back(read_uint(input, 8));
+                        }
+                        op.expected_allocs.reserve(alloc_cnt);
+                        for (std::uint32_t i = 0; i < alloc_cnt; ++i) {
+                            ExpectedAlloc exp;
+                            exp.unit_index = read_uint(input, 8);
+                            exp.postings = read_uint(input, 8);
+                            exp.beam = read_uint(input, 8);
+                            op.expected_allocs.push_back(exp);
+                        }
                     }
-                    op.expected_tombstone_ids.reserve(tomb_cnt);
-                    for (std::uint32_t i = 0; i < tomb_cnt; ++i) {
-                        op.expected_tombstone_ids.push_back(read_uint(input, 8));
-                    }
-                    op.expected_allocs.reserve(alloc_cnt);
-                    for (std::uint32_t i = 0; i < alloc_cnt; ++i) {
-                        ExpectedAlloc exp;
-                        exp.unit_index = read_uint(input, 8);
-                        exp.postings = read_uint(input, 8);
-                        exp.beam = read_uint(input, 8);
-                        op.expected_allocs.push_back(exp);
-                    }
+                    wl.ops.push_back(std::move(op));
                 }
-                wl.ops.push_back(std::move(op));
+                out.push_back(std::move(wl));
             }
-            workloads_.push_back(std::move(wl));
-        }
+        };
+
+        read_workloads(workload_count, workloads_);
+        read_workloads(recovery_count, recovery_workloads_);
 
         ASSERT_EQ(input.peek(), std::char_traits<char>::eof());
+    }
+
+    using PayloadMap =
+        std::unordered_map<VecId, std::pair<std::vector<std::uint8_t>, std::vector<std::byte>>>;
+
+    void verify_checkpoint(CoreLsmIndex& index, const WorkloadOp& op, const PayloadMap& payloads) {
+        auto snap_or = index.snapshot();
+        ASSERT_TRUE(snap_or.ok()) << snap_or.status().message();
+        const LsmSnapshot& snap = snap_or.value();
+        ASSERT_NE(snap.tombstones, nullptr);
+
+        std::uint32_t sealed_units = 0;
+        std::uint32_t active_live = 0;
+        std::vector<VecId> observed_live;
+        std::vector<VecId> observed_tombstoned_physical;
+
+        for (const auto& unit : snap.units) {
+            if (unit.active) {
+                active_live = static_cast<std::uint32_t>(unit.live_vectors);
+            } else {
+                ++sealed_units;
+            }
+            auto read_or = unit.segment->read();
+            ASSERT_TRUE(read_or.ok()) << read_or.status().message();
+            const auto& guard = read_or.value();
+            const VectorStore& vectors = guard->vectors();
+            const MetadataStore& metadata = guard->metadata();
+            ASSERT_EQ(vectors.dimension(), kWorkloadDim);
+            ASSERT_GE(vectors.stride(), kWorkloadDim);
+            std::uint64_t unit_live = 0;
+            for (std::uint64_t r = 0; r < vectors.size(); ++r) {
+                const auto row = static_cast<RowId>(r);
+                const auto id_or = vectors.id(row);
+                ASSERT_TRUE(id_or.ok()) << id_or.status().message();
+                const auto ext_id = id_or.value();
+                if (snap.tombstones->contains(ext_id)) {
+                    observed_tombstoned_physical.push_back(ext_id);
+                    continue;
+                }
+                ++unit_live;
+                observed_live.push_back(ext_id);
+
+                const auto it = payloads.find(ext_id);
+                ASSERT_NE(it, payloads.end());
+                const auto view_or = vectors.at(row);
+                ASSERT_TRUE(view_or.ok()) << view_or.status().message();
+                const auto view = view_or.value();
+                ASSERT_EQ(view.size(), vectors.stride());
+                for (std::uint32_t d = 0; d < kWorkloadDim; ++d) {
+                    EXPECT_EQ(view[d], it->second.first[d]);
+                }
+                for (std::uint32_t d = kWorkloadDim; d < vectors.stride(); ++d) {
+                    EXPECT_EQ(view[d], 0U);
+                }
+                const auto meta_or = metadata.at(row);
+                ASSERT_TRUE(meta_or.ok()) << meta_or.status().message();
+                const auto meta_blob = meta_or.value();
+                ASSERT_EQ(meta_blob.size(), it->second.second.size());
+                EXPECT_TRUE(std::equal(meta_blob.begin(), meta_blob.end(),
+                                       it->second.second.begin(), it->second.second.end()));
+            }
+            EXPECT_EQ(unit_live, unit.live_vectors);
+        }
+
+        EXPECT_EQ(sealed_units, op.expected_sealed_count);
+        EXPECT_EQ(active_live, op.expected_active_live);
+
+        std::sort(observed_live.begin(), observed_live.end());
+        EXPECT_EQ(observed_live, op.expected_live_ids);
+
+        std::sort(observed_tombstoned_physical.begin(), observed_tombstoned_physical.end());
+        EXPECT_EQ(observed_tombstoned_physical, op.expected_tombstone_ids);
+
+        for (const VecId dead : op.expected_tombstone_ids) {
+            EXPECT_TRUE(snap.tombstones->contains(dead));
+            EXPECT_EQ(index.metadata_copy(dead).status().code(), StatusCode::not_found);
+        }
+
+        const auto plan_or =
+            QueryPlan::allocate(snap.units, SearchParams{.posting_budget = op.query_budget});
+        ASSERT_TRUE(plan_or.ok()) << plan_or.status().message();
+        const auto& allocs = plan_or.value();
+        ASSERT_EQ(allocs.size(), op.expected_allocs.size());
+        for (std::size_t a = 0; a < allocs.size(); ++a) {
+            EXPECT_EQ(allocs[a].unit_index, op.expected_allocs[a].unit_index);
+            EXPECT_EQ(allocs[a].postings, op.expected_allocs[a].postings);
+            EXPECT_EQ(allocs[a].beam, op.expected_allocs[a].beam);
+        }
     }
 
     void run_workload(const WorkloadSpec& wl, bool use_builder_backend) {
@@ -278,8 +382,7 @@ class LsmOracleTest : public testing::Test {
         ASSERT_TRUE(index_or.ok()) << index_or.status().message();
         auto& index = *index_or.value();
 
-        std::unordered_map<VecId, std::pair<std::vector<std::uint8_t>, std::vector<std::byte>>>
-            payloads;
+        PayloadMap payloads;
 
         for (std::size_t op_idx = 0; op_idx < wl.ops.size(); ++op_idx) {
             const auto& op = wl.ops[op_idx];
@@ -297,90 +400,7 @@ class LsmOracleTest : public testing::Test {
             } else if (op.kind == kOpDrainAll) {
                 (void)bg.run_all();
             } else if (op.kind == kOpCheckpoint) {
-                auto snap_or = index.snapshot();
-                ASSERT_TRUE(snap_or.ok()) << snap_or.status().message();
-                const LsmSnapshot& snap = snap_or.value();
-                ASSERT_NE(snap.tombstones, nullptr);
-
-                // Verify sealed unit count and active unit live count.
-                std::uint32_t sealed_units = 0;
-                std::uint32_t active_live = 0;
-                std::vector<VecId> observed_live;
-                std::vector<VecId> observed_tombstoned_physical;
-
-                for (const auto& unit : snap.units) {
-                    if (unit.active) {
-                        active_live = static_cast<std::uint32_t>(unit.live_vectors);
-                    } else {
-                        ++sealed_units;
-                    }
-                    auto read_or = unit.segment->read();
-                    ASSERT_TRUE(read_or.ok()) << read_or.status().message();
-                    const auto& guard = read_or.value();
-                    const VectorStore& vectors = guard->vectors();
-                    const MetadataStore& metadata = guard->metadata();
-                    ASSERT_EQ(vectors.dimension(), kWorkloadDim);
-                    ASSERT_GE(vectors.stride(), kWorkloadDim);
-                    std::uint64_t unit_live = 0;
-                    for (std::uint64_t r = 0; r < vectors.size(); ++r) {
-                        const auto row = static_cast<RowId>(r);
-                        const auto id_or = vectors.id(row);
-                        ASSERT_TRUE(id_or.ok()) << id_or.status().message();
-                        const auto ext_id = id_or.value();
-                        if (snap.tombstones->contains(ext_id)) {
-                            observed_tombstoned_physical.push_back(ext_id);
-                            continue;
-                        }
-                        ++unit_live;
-                        observed_live.push_back(ext_id);
-
-                        const auto it = payloads.find(ext_id);
-                        ASSERT_NE(it, payloads.end());
-                        const auto view_or = vectors.at(row);
-                        ASSERT_TRUE(view_or.ok()) << view_or.status().message();
-                        const auto view = view_or.value();
-                        ASSERT_EQ(view.size(), vectors.stride());
-                        for (std::uint32_t d = 0; d < kWorkloadDim; ++d) {
-                            EXPECT_EQ(view[d], it->second.first[d]);
-                        }
-                        for (std::uint32_t d = kWorkloadDim; d < vectors.stride(); ++d) {
-                            EXPECT_EQ(view[d], 0U);
-                        }
-                        const auto meta_or = metadata.at(row);
-                        ASSERT_TRUE(meta_or.ok()) << meta_or.status().message();
-                        const auto meta_blob = meta_or.value();
-                        ASSERT_EQ(meta_blob.size(), it->second.second.size());
-                        EXPECT_TRUE(std::equal(meta_blob.begin(), meta_blob.end(),
-                                               it->second.second.begin(), it->second.second.end()));
-                    }
-                    EXPECT_EQ(unit_live, unit.live_vectors);
-                }
-
-                EXPECT_EQ(sealed_units, op.expected_sealed_count);
-                EXPECT_EQ(active_live, op.expected_active_live);
-
-                std::sort(observed_live.begin(), observed_live.end());
-                EXPECT_EQ(observed_live, op.expected_live_ids);
-
-                std::sort(observed_tombstoned_physical.begin(), observed_tombstoned_physical.end());
-                EXPECT_EQ(observed_tombstoned_physical, op.expected_tombstone_ids);
-
-                for (const VecId dead : op.expected_tombstone_ids) {
-                    EXPECT_TRUE(snap.tombstones->contains(dead));
-                    EXPECT_EQ(index.metadata_copy(dead).status().code(), StatusCode::not_found);
-                }
-
-                // Verify QueryPlan::allocate on the live snapshot matches Python oracle.
-                const auto plan_or = QueryPlan::allocate(
-                    snap.units, SearchParams{.posting_budget = op.query_budget});
-                ASSERT_TRUE(plan_or.ok()) << plan_or.status().message();
-                const auto& allocs = plan_or.value();
-                ASSERT_EQ(allocs.size(), op.expected_allocs.size());
-                for (std::size_t a = 0; a < allocs.size(); ++a) {
-                    EXPECT_EQ(allocs[a].unit_index, op.expected_allocs[a].unit_index);
-                    EXPECT_EQ(allocs[a].postings, op.expected_allocs[a].postings);
-                    EXPECT_EQ(allocs[a].beam, op.expected_allocs[a].beam);
-                }
+                verify_checkpoint(index, op, payloads);
             }
         }
 
@@ -388,9 +408,109 @@ class LsmOracleTest : public testing::Test {
         ASSERT_TRUE(index.shutdown(true).ok());
     }
 
+    void run_recovery_workload(const WorkloadSpec& wl) {
+        static std::atomic<std::uint64_t> dir_seq{0};
+        const std::filesystem::path index_dir =
+            std::filesystem::temp_directory_path() /
+            ("vdb_lsm_oracle_rec_" + std::to_string(dir_seq.fetch_add(1U)));
+        std::error_code ec;
+        std::filesystem::remove_all(index_dir, ec);
+
+        Config cfg;
+        cfg.dimension = kWorkloadDim;
+        cfg.seal_threshold = wl.seal_threshold;
+        cfg.durability = Durability::sync_on_write;
+        cfg.backpressure = Backpressure::reject_inserts;
+        cfg.merge_factor = wl.merge_factor;
+        cfg.max_pending_merges = wl.max_pending_merges;
+
+        auto wal = std::make_shared<FakeWal>();
+        ManualExecutor fg(true);
+        ManualExecutor bg(true);
+        auto builder = std::make_shared<FakeSegmentBuilder>();
+        std::unordered_map<SegmentId, std::shared_ptr<const Segment>> segment_registry;
+
+        auto active_factory = [&](SegmentId id) -> StatusOr<std::shared_ptr<MutableSegment>> {
+            return std::shared_ptr<MutableSegment>(
+                std::make_shared<FakeMutableSegment>(id, cfg.dimension));
+        };
+        auto seg_opener = [&](const std::filesystem::path&,
+                              SegmentId id) -> StatusOr<std::shared_ptr<const Segment>> {
+            const auto it = segment_registry.find(id);
+            if (it == segment_registry.end()) {
+                return Status{StatusCode::not_found, "missing segment in oracle registry"};
+            }
+            return it->second;
+        };
+
+        auto open_index = [&]() -> RecoveredIndex {
+            RecoveryOptions ropts;
+            ropts.index_dir = index_dir;
+            ropts.config = cfg;
+            ropts.active_factory = active_factory;
+            ropts.wal = wal;
+            ropts.foreground_pool = &fg;
+            ropts.background_pool = &bg;
+            ropts.segment_builder = builder;
+            ropts.segment_opener = seg_opener;
+            ropts.on_seal_hook = [&](const SealCommit& c) -> Status {
+                segment_registry[c.segment_id] = c.segment;
+                return {};
+            };
+            auto rec_or = recover_lsm_index(std::move(ropts));
+            EXPECT_TRUE(rec_or.ok()) << rec_or.status().message();
+            return std::move(rec_or).value();
+        };
+
+        RecoveredIndex session = open_index();
+        PayloadMap payloads;
+
+        for (std::size_t op_idx = 0; op_idx < wl.ops.size(); ++op_idx) {
+            const auto& op = wl.ops[op_idx];
+            SCOPED_TRACE("recovery_op_idx=" + std::to_string(op_idx));
+            if (op.kind == kOpInsert) {
+                auto vec = deterministic_vector(op);
+                auto meta = deterministic_metadata(op);
+                ASSERT_TRUE(session.index->insert(vec, op.id, meta).ok());
+                payloads.emplace(op.id, std::make_pair(std::move(vec), std::move(meta)));
+            } else if (op.kind == kOpRemove) {
+                ASSERT_TRUE(session.index->remove(op.id).ok());
+            } else if (op.kind == kOpDrainOne) {
+                (void)bg.run_next();
+            } else if (op.kind == kOpDrainAll) {
+                (void)bg.run_all();
+            } else if (op.kind == kOpVacuum) {
+                const VacuumPolicy policy{
+                    .deletion_threshold = static_cast<double>(op.vacuum_threshold_pct) / 100.0,
+                    .max_jobs_per_pass = 1U,
+                };
+                auto vac_or = run_vacuum_pass(*session.index, policy);
+                ASSERT_TRUE(vac_or.ok()) << vac_or.status().message();
+                (void)bg.run_all();
+            } else if (op.kind == kOpCrashReopen) {
+                const LsmSnapshot pre_crash = session.index->snapshot().value();
+                for (const auto& u : pre_crash.units) {
+                    if (!u.active) {
+                        segment_registry[u.segment->id()] = u.segment;
+                    }
+                }
+                ASSERT_TRUE(session.index->shutdown(true).ok());
+                const std::size_t appends_before = wal->append_count();
+                session = open_index();
+                EXPECT_EQ(wal->append_count(), appends_before);
+            } else if (op.kind == kOpCheckpoint) {
+                verify_checkpoint(*session.index, op, payloads);
+            }
+        }
+
+        ASSERT_TRUE(session.index->shutdown(true).ok());
+        std::filesystem::remove_all(index_dir, ec);
+    }
+
     std::vector<QueryPlanCase> query_cases_;
     std::vector<CascadeTraceSpec> cascade_traces_;
     std::vector<WorkloadSpec> workloads_;
+    std::vector<WorkloadSpec> recovery_workloads_;
 };
 
 TEST_F(LsmOracleTest, QueryPlanMatchesPythonOracle) {
@@ -493,6 +613,13 @@ TEST_F(LsmOracleTest, WorkloadsMatchPythonOracleWithBothBackends) {
         SCOPED_TRACE("workload=" + std::to_string(w));
         run_workload(workloads_[w], /*use_builder_backend=*/false);
         run_workload(workloads_[w], /*use_builder_backend=*/true);
+    }
+}
+
+TEST_F(LsmOracleTest, CrashRecoveryAndVacuumMatchPythonOracle) {
+    for (std::size_t w = 0; w < recovery_workloads_.size(); ++w) {
+        SCOPED_TRACE("recovery_workload=" + std::to_string(w));
+        run_recovery_workload(recovery_workloads_[w]);
     }
 }
 

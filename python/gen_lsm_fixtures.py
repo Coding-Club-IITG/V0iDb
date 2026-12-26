@@ -13,7 +13,7 @@ from pathlib import Path
 import random
 import struct
 
-MAGIC = b"VDBLSM01"
+MAGIC = b"VDBLSM02"
 SEED = 20261225
 UINT32_MAX = (1 << 32) - 1
 UINT64_MAX = (1 << 64) - 1
@@ -23,6 +23,8 @@ OP_REMOVE = 2
 OP_DRAIN_ONE = 3
 OP_DRAIN_ALL = 4
 OP_CHECKPOINT = 5
+OP_VACUUM = 6
+OP_CRASH_REOPEN = 7
 
 
 def oracle_query_plan(units, posting_budget):
@@ -304,6 +306,46 @@ class OracleLsm:
         while self.drain_one():
             pass
 
+    def vacuum_one(self, threshold_pct):
+        threshold = threshold_pct / 100.0
+        candidates = []
+        for lvl in sorted(self.levels):
+            for seg in self.levels[lvl]:
+                if seg.reserved_by != 0 or not seg.ids:
+                    continue
+                matched = sum(1 for vid in seg.ids if vid in self.tombstones)
+                frac = matched / len(seg.ids)
+                if matched > 0 and frac >= threshold:
+                    candidates.append((-frac, lvl, seg.seg_id, seg))
+        if not candidates:
+            return False
+        candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        _, lvl, _, target = candidates[0]
+        output_id = self.next_seg_id
+        self.next_seg_id += 1
+        surviving = [vid for vid in target.ids if vid not in self.tombstones]
+        reclaimed = [vid for vid in target.ids if vid in self.tombstones]
+        for vid in reclaimed:
+            del self.id_owner[vid]
+            self.tombstones.discard(vid)
+        bucket = self.levels[lvl]
+        self.levels[lvl] = [seg for seg in bucket if seg.seg_id != target.seg_id]
+        if not self.levels[lvl]:
+            del self.levels[lvl]
+        if surviving:
+            for vid in surviving:
+                self.id_owner[vid] = output_id
+            self.levels.setdefault(lvl, []).append(OracleSegment(output_id, lvl, surviving))
+        self._schedule()
+        return True
+
+    def crash_reopen(self):
+        # Active segment allocates a fresh segment ID on recovery, then replays active_ids.
+        self.active_id = self.next_seg_id
+        self.next_seg_id += 1
+        for vid in self.active_ids:
+            self.id_owner[vid] = self.active_id
+
     def checkpoint(self, query_budget):
         live_ids = sorted(vec_id for vec_id in self.id_owner if vec_id not in self.tombstones)
         tomb_ids = sorted(self.tombstones)
@@ -414,21 +456,67 @@ def build_workloads(rng):
     return workloads
 
 
+def build_recovery_workloads():
+    workloads = []
+
+    # Recovery + Vacuum workload: inserts, seals, deletes, crash-reopen (WAL replay),
+    # threshold vacuum (including empty-replacement vacuum), and post-reopen checkpoint.
+    ops = []
+    sim = OracleLsm(merge_factor=3, seal_threshold=4, max_pending_merges=4)
+    for vec_id in range(1, 11):  # Seals seg1={1..4}, seg2={5..8}; active={9,10}
+        sim.insert(vec_id)
+        ops.append((OP_INSERT, vec_id, (vec_id * 11) & 0xFF, vec_id % 5))
+    for vec_id in (1, 2, 3, 5, 9):  # 75% deleted in seg1, 25% in seg2, 50% in active
+        sim.remove(vec_id)
+        ops.append((OP_REMOVE, vec_id))
+    ops.append((OP_CHECKPOINT, 10, sim.checkpoint(10)))
+
+    # Simulate crash and reopen (replays unsealed active ops {9, 10} + remove(9)).
+    sim.crash_reopen()
+    ops.append((OP_CRASH_REOPEN,))
+    ops.append((OP_CHECKPOINT, 10, sim.checkpoint(10)))
+
+    # Vacuum seg1 (75% >= 50%) and drain; then delete remaining live vector 4 and vacuum again.
+    sim.vacuum_one(50)
+    ops.append((OP_VACUUM, 50))
+    ops.append((OP_CHECKPOINT, 10, sim.checkpoint(10)))
+
+    sim.remove(4)
+    ops.append((OP_REMOVE, 4))
+    sim.vacuum_one(50)
+    ops.append((OP_VACUUM, 50))
+    ops.append((OP_CHECKPOINT, 10, sim.checkpoint(10)))
+
+    # Insert 2 more to seal active segment and trigger L0->L1 merge (T=3).
+    for vec_id in (11, 12):
+        sim.insert(vec_id)
+        ops.append((OP_INSERT, vec_id, (vec_id * 17) & 0xFF, vec_id % 4))
+    sim.drain_all()
+    ops.append((OP_DRAIN_ALL,))
+    sim.crash_reopen()
+    ops.append((OP_CRASH_REOPEN,))
+    ops.append((OP_CHECKPOINT, 12, sim.checkpoint(12)))
+    workloads.append((3, 4, 4, ops))
+    return workloads
+
+
 def generate():
     rng = random.Random(SEED)
     query_cases = build_query_plan_cases(rng)
     cascade_traces = build_cascade_traces()
     workloads = build_workloads(rng)
+    recovery_workloads = build_recovery_workloads()
 
     data = bytearray()
     data.extend(
         struct.pack(
-            "<8sQIII",
+            "<8sQIIII",
             MAGIC,
             SEED,
             len(query_cases),
             len(cascade_traces),
             len(workloads),
+            len(recovery_workloads),
         )
     )
 
@@ -453,41 +541,45 @@ def generate():
             for lvl, cnt in level_snapshot:
                 data.extend(struct.pack("<II", lvl, cnt))
 
-    # Section 3: End-to-end workloads.
-    for merge_factor, seal_threshold, max_pending, ops in workloads:
-        data.extend(struct.pack("<IQII", merge_factor, seal_threshold, max_pending, len(ops)))
-        for op in ops:
-            kind = op[0]
-            data.extend(struct.pack("<B", kind))
-            if kind == OP_INSERT:
-                _, vec_id, seed_byte, meta_len = op
-                data.extend(struct.pack("<QBB", vec_id, seed_byte, meta_len))
-            elif kind == OP_REMOVE:
-                _, vec_id = op
-                data.extend(struct.pack("<Q", vec_id))
-            elif kind in (OP_DRAIN_ONE, OP_DRAIN_ALL):
-                pass
-            elif kind == OP_CHECKPOINT:
-                _, query_budget, (live_ids, tomb_ids, sealed_count, active_live, allocs) = op
-                data.extend(
-                    struct.pack(
-                        "<IIIIII",
-                        query_budget,
-                        len(live_ids),
-                        len(tomb_ids),
-                        sealed_count,
-                        active_live,
-                        len(allocs),
+    # Section 3 & 4: End-to-end and crash-recovery/vacuum workloads.
+    for wl_group in (workloads, recovery_workloads):
+        for merge_factor, seal_threshold, max_pending, ops in wl_group:
+            data.extend(struct.pack("<IQII", merge_factor, seal_threshold, max_pending, len(ops)))
+            for op in ops:
+                kind = op[0]
+                data.extend(struct.pack("<B", kind))
+                if kind == OP_INSERT:
+                    _, vec_id, seed_byte, meta_len = op
+                    data.extend(struct.pack("<QBB", vec_id, seed_byte, meta_len))
+                elif kind == OP_REMOVE:
+                    _, vec_id = op
+                    data.extend(struct.pack("<Q", vec_id))
+                elif kind in (OP_DRAIN_ONE, OP_DRAIN_ALL, OP_CRASH_REOPEN):
+                    pass
+                elif kind == OP_VACUUM:
+                    _, threshold_pct = op
+                    data.extend(struct.pack("<I", threshold_pct))
+                elif kind == OP_CHECKPOINT:
+                    _, query_budget, (live_ids, tomb_ids, sealed_count, active_live, allocs) = op
+                    data.extend(
+                        struct.pack(
+                            "<IIIIII",
+                            query_budget,
+                            len(live_ids),
+                            len(tomb_ids),
+                            sealed_count,
+                            active_live,
+                            len(allocs),
+                        )
                     )
-                )
-                for vec_id in live_ids:
-                    data.extend(struct.pack("<Q", vec_id))
-                for vec_id in tomb_ids:
-                    data.extend(struct.pack("<Q", vec_id))
-                for unit_idx, postings, beam in allocs:
-                    data.extend(struct.pack("<QQQ", unit_idx, postings, beam))
-            else:
-                raise AssertionError(f"unknown op kind {kind}")
+                    for vec_id in live_ids:
+                        data.extend(struct.pack("<Q", vec_id))
+                    for vec_id in tomb_ids:
+                        data.extend(struct.pack("<Q", vec_id))
+                    for unit_idx, postings, beam in allocs:
+                        data.extend(struct.pack("<QQQ", unit_idx, postings, beam))
+                else:
+                    raise AssertionError(f"unknown op kind {kind}")
 
     return bytes(data)
 

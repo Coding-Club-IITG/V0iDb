@@ -1,5 +1,7 @@
 #include "cascade.hpp"
 #include "lsm_index.hpp"
+#include "manifest.hpp"
+#include "merge.hpp"
 #include "support/lsm_test_doubles.hpp"
 
 #include "vdb/lsm.hpp"
@@ -10,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <vector>
 
@@ -329,6 +332,107 @@ void BM_SnapshotAndQueryPlanScaling(benchmark::State& state) {
     state.counters["total_beam"] = static_cast<double>(total_beam);
 }
 
+void BM_CompositeMergeZeroCopy(benchmark::State& state) {
+    const auto input_count = static_cast<std::size_t>(state.range(0));
+    const auto rows_per_seg = static_cast<std::size_t>(state.range(1));
+    constexpr std::uint32_t dim = 32;
+    constexpr std::uint32_t stride = 32;
+
+    std::vector<vdb::lsm::MergeInputSegment> inputs;
+    inputs.reserve(input_count);
+    vdb::lsm::TombstoneSet tombstones;
+    vdb::VecId next_id = 1;
+    for (std::size_t s = 0; s < input_count; ++s) {
+        std::vector<vdb::lsm::test::StoredRow> rows(rows_per_seg);
+        for (std::size_t r = 0; r < rows_per_seg; ++r) {
+            rows[r].id = next_id++;
+            rows[r].vec.assign(stride, static_cast<std::uint8_t>((r + s) & 0xFFU));
+            if (r % 4U == 0U) {
+                (void)tombstones.add(rows[r].id);
+            }
+        }
+        auto seg = std::make_shared<vdb::lsm::test::FakeImmutableSegment>(
+            static_cast<vdb::SegmentId>(s + 1U), dim, stride, std::move(rows));
+        inputs.push_back(
+            vdb::lsm::MergeInputSegment{seg, static_cast<vdb::SegmentId>(s + 1U), 0U});
+    }
+    auto tomb_snap = tombstones.snapshot().value();
+    const std::size_t expected_surviving =
+        input_count * (rows_per_seg - (rows_per_seg + 3U) / 4U);
+
+    for (auto _ : state) {
+        (void)_;
+        auto view_or =
+            vdb::lsm::CompositeMergeView::create(inputs, tomb_snap.get(), dim);
+        if (!view_or.ok() || view_or.value().surviving_count != expected_surviving) {
+            state.SkipWithError("CompositeMergeView validation failed");
+            return;
+        }
+        benchmark::DoNotOptimize(view_or.value().vectors->size());
+    }
+
+    state.SetItemsProcessed(state.iterations() *
+                            static_cast<std::int64_t>(input_count * rows_per_seg));
+    state.counters["surviving_rows"] = static_cast<double>(expected_surviving);
+}
+
+void BM_GlobalManifestEncodeDecode(benchmark::State& state) {
+    const auto seg_count = static_cast<std::size_t>(state.range(0));
+    const auto tomb_count = static_cast<std::size_t>(state.range(1));
+
+    vdb::lsm::TombstoneSet ts;
+    for (std::size_t i = 1; i <= tomb_count; ++i) {
+        (void)ts.add(static_cast<vdb::VecId>(i * 7U));
+    }
+    auto snap = ts.snapshot().value();
+
+    vdb::lsm::GlobalManifest m;
+    m.generation = 42U;
+    m.config.dimension = 128;
+    m.config.seal_threshold = 1000;
+    m.config.durability = vdb::Durability::sync_on_write;
+    m.config.backpressure = vdb::Backpressure::reject_inserts;
+    m.next_segment_id = static_cast<vdb::SegmentId>(seg_count + 10U);
+    m.wal_checkpoint_lsn = 5000U;
+    m.wal_truncated_through = 4000U;
+    m.tombstone_blob = vdb::lsm::TombstoneSet::serialize(*snap).value();
+    for (std::size_t s = 1; s <= seg_count; ++s) {
+        m.segments.push_back(vdb::lsm::GlobalSegmentEntry{
+            .id = static_cast<vdb::SegmentId>(s),
+            .level = static_cast<std::uint32_t>(s % 4U),
+            .vector_count = 1000U,
+            .live_vectors = 900U,
+            .relative_dir = "segments/seg_" + std::to_string(s),
+        });
+    }
+
+    auto verify_enc = vdb::lsm::encode_global_manifest(m);
+    if (!verify_enc.ok() || !vdb::lsm::decode_global_manifest(verify_enc.value()).ok()) {
+        state.SkipWithError("GlobalManifest round-trip validation failed");
+        return;
+    }
+
+    std::size_t encoded_bytes = 0;
+    for (auto _ : state) {
+        (void)_;
+        auto enc = vdb::lsm::encode_global_manifest(m);
+        if (!enc.ok()) {
+            state.SkipWithError("encode failed");
+            return;
+        }
+        encoded_bytes = enc.value().size();
+        auto dec = vdb::lsm::decode_global_manifest(enc.value());
+        if (!dec.ok()) {
+            state.SkipWithError("decode failed");
+            return;
+        }
+        benchmark::DoNotOptimize(dec.value().generation);
+    }
+
+    state.SetBytesProcessed(state.iterations() * static_cast<std::int64_t>(encoded_bytes));
+    state.counters["manifest_bytes"] = static_cast<double>(encoded_bytes);
+}
+
 // NOLINTBEGIN(bugprone-throwing-static-initialization)
 BENCHMARK(BM_QueryPlanAllocate)
     ->ArgPair(4, 16)
@@ -350,6 +454,10 @@ BENCHMARK(BM_SnapshotAndQueryPlanScaling)
     ->ArgPair(4, 31)
     ->ArgPair(2, 127)
     ->ArgPair(4, 127);
+
+BENCHMARK(BM_CompositeMergeZeroCopy)->ArgPair(2, 512)->ArgPair(4, 1024);
+
+BENCHMARK(BM_GlobalManifestEncodeDecode)->ArgPair(16, 256)->ArgPair(64, 2048);
 // NOLINTEND(bugprone-throwing-static-initialization)
 
 } // namespace

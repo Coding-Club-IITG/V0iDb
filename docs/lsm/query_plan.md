@@ -28,10 +28,11 @@ clustering/internals factories:
    scaling, exact write amplification across merge factors `T`, pending-merge accumulation,
    and snapshot + query-budget read amplification.
 
-**Deferred until `feat/lsm-persistence` and Phase 3 real dependencies land:**
-- Crash-recovery, manifest, and WAL-replay differential tests.
-- True merge-vs-direct-static equivalence against the production `SegmentBuilder`.
-- End-to-end wall-clock / `scan_distances` / `pages_touched` benchmarks over real storage.
+**Deferred until Phase 3 real clustering/internals (`Wal`, `ThreadPool`, `MutableSegment`, production `SegmentBuilder`) land on `main`:**
+- True merge-vs-direct-static equivalence against the clustered production `SegmentBuilder`.
+- End-to-end wall-clock / `scan_distances` / `pages_touched` benchmarks over real clustered segments and real disk WAL.
+
+*(Crash-recovery, manifest, WAL-replay, vacuum differential tests, and zero-copy composite-merge / global-manifest persistence benchmarks are now implemented alongside `docs/lsm/persistence_design.md`.)*
 
 ## 2. Query planner (`vdb::QueryPlan::allocate`)
 
