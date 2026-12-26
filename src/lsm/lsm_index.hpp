@@ -93,9 +93,34 @@ struct CoreLsmDependencies {
     SealPersistence seal_persistence;
 };
 
+struct CoreLsmRestoredSegment {
+    SegmentId id = 0;
+    std::uint32_t level = 0;
+    std::shared_ptr<const Segment> segment;
+    std::vector<VecId> physical_ids;
+};
+
+struct CoreLsmRestoreState {
+    SegmentId next_segment_id = 1;
+    Lsn wal_checkpoint_lsn = 0;
+    Lsn wal_flushed_lsn = 0;
+    std::vector<VecId> tombstone_ids;
+    std::vector<CoreLsmRestoredSegment> sealed_segments;
+};
+
+struct SealedSegmentSummary {
+    SegmentId id = 0;
+    std::uint32_t level = 0;
+    std::uint64_t live_vectors = 0;
+    bool reserved = false;
+    std::vector<VecId> physical_ids;
+};
+
 class CoreLsmIndex final : public LsmIndex {
   public:
     static StatusOr<std::unique_ptr<CoreLsmIndex>> create(CoreLsmDependencies dependencies);
+    static StatusOr<std::unique_ptr<CoreLsmIndex>> restore(CoreLsmDependencies dependencies,
+                                                            CoreLsmRestoreState recovered);
 
     CoreLsmIndex(const CoreLsmIndex&) = delete;
     CoreLsmIndex& operator=(const CoreLsmIndex&) = delete;
@@ -120,11 +145,20 @@ class CoreLsmIndex final : public LsmIndex {
     // Retries scheduling eligible merges if the cascade has unreserved groups.
     Status schedule_merges();
 
+    // Schedules a standalone same-level vacuum rebuild for a single unreserved sealed segment.
+    Status schedule_vacuum(SegmentId segment_id);
+
+    // Applies a WAL record during crash recovery without appending to the WAL again.
+    Status replay_record(const WalRecordView& record);
+
     // Inspection helpers for tests and teammate integration.
     [[nodiscard]] std::size_t pending_merge_count() const;
     [[nodiscard]] std::vector<CascadeEntry> cascade_entries() const;
+    [[nodiscard]] std::vector<SealedSegmentSummary> sealed_segment_summaries() const;
     [[nodiscard]] CascadeMetrics cascade_metrics() const;
     [[nodiscard]] Status last_merge_status() const;
+    [[nodiscard]] Lsn last_wal_lsn() const;
+    [[nodiscard]] Lsn last_flushed_lsn() const;
     [[nodiscard]] bool is_poisoned() const;
 
   private:
@@ -133,9 +167,14 @@ class CoreLsmIndex final : public LsmIndex {
 
     void begin_shutdown_noexcept() noexcept;
     Status insert_validated_one(VectorView vector, VecId id, Blob metadata);
+    Status apply_insert_to_active(VectorView vector, VecId id, Blob metadata, Lsn wal_lsn,
+                                  bool from_replay);
+    Status apply_remove_to_state(VecId id, Lsn wal_lsn);
     Status seal_active_segment();
     Status wait_or_reject_backpressure();
 
+    static StatusOr<bool> submit_reserved_job(const std::shared_ptr<CoreState>& state,
+                                              MergeTaskSpec spec);
     static Status schedule_ready_merges(const std::shared_ptr<CoreState>& state);
     [[nodiscard]] static Status apply_merge_result(const std::shared_ptr<CoreState>& state,
                                                    const MergeTaskSpec& spec,
