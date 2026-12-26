@@ -25,6 +25,18 @@ Tests are labelled `unit` and `differential`. For example,
 `ctest --preset debug -L differential` runs the C++ oracle comparisons.
 The fixture reproducibility check runs when Python is available.
 
+## Native macOS
+
+The `macos-clang` preset uses the Apple Clang tools at `/usr/bin/clang` and
+`/usr/bin/clang++`, with Ninja and a Debug build. Install Xcode Command Line
+Tools and Ninja before configuring.
+
+```sh
+cmake --preset macos-clang
+cmake --build --preset macos-clang --parallel
+ctest --preset macos-clang
+```
+
 ## Native Windows
 
 `windows-msvc` detects the installed Visual Studio version. `windows-gcc` uses

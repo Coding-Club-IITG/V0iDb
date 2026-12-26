@@ -20,3 +20,10 @@ target_link_libraries(vdb_result_order_benchmark PRIVATE
 add_executable(vdb_distance_benchmark distance_benchmark.cpp)
 target_link_libraries(vdb_distance_benchmark PRIVATE
     vdb::internals vdb_build_options benchmark::benchmark_main)
+
+find_package(Threads REQUIRED)
+add_executable(vdb_lsm_benchmark lsm_benchmark.cpp)
+target_include_directories(vdb_lsm_benchmark PRIVATE
+    "${PROJECT_SOURCE_DIR}/tests/unit/lsm")
+target_link_libraries(vdb_lsm_benchmark PRIVATE
+    vdb::lsm vdb_build_options Threads::Threads benchmark::benchmark_main)
