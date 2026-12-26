@@ -359,3 +359,20 @@ target_link_libraries(vdb_lsm_oracle
 target_compile_definitions(vdb_lsm_oracle PRIVATE
     VDB_LSM_ORACLE_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/lsm_oracle.vdbfixture")
 gtest_discover_tests(vdb_lsm_oracle DISCOVERY_MODE PRE_TEST PROPERTIES LABELS differential)
+
+add_executable(vdb_lsm_inplace_integration_tests unit/lsm/lsm_inplace_integration_test.cpp)
+target_include_directories(vdb_lsm_inplace_integration_tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/tests/unit/lsm
+)
+target_link_libraries(vdb_lsm_inplace_integration_tests
+    PRIVATE
+        vdb::lsm
+        vdb::inplace
+        vdb::formats
+        vdb_build_options
+        vdb_sanitizers
+        Threads::Threads
+        GTest::gtest_main
+)
+gtest_discover_tests(vdb_lsm_inplace_integration_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
