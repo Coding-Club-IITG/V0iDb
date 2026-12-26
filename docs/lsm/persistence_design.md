@@ -10,7 +10,7 @@
 
 1. **Zero-copy merge input adaptation (`CompositeVectorStore`, `CompositeMetadataStore`):**
    - Never materialize the full surviving dataset in RAM when invoking `SegmentBuilder::build()`.
-   - Pin `SegmentRead` guards across the entire build, filter out tombstoned external IDs using the pinned `Tombstones` snapshot, validate uniform `dimension` and 32-element `stride`, enforce `< 2^32` total surviving rows, preserve exact row-aligned metadata (`none` / `sparse` / `dense`), and bound non-contiguous scratch block allocations via an LRU cache keyed by `(first, count)`.
+   - Pin `SegmentRead` guards across the entire build, filter out tombstoned external IDs using the pinned `Tombstones` snapshot, validate uniform `dimension` and 32-element `stride`, enforce `< 2^32` total surviving rows, preserve exact row-aligned metadata (`none` / `sparse` / `dense`), and materialize non-contiguous scratch blocks into a stable, non-evicting bounded pool (returning `resource_exhausted` before publication if `max_scratch_bytes` would be exceeded, never invalidating returned `VectorBlock` spans).
 2. **Serialized, crash-atomic manifest publication (`PersistenceCoordinator`):**
    - A single coordinator mutex serializes all durable manifest transitions (`seal`, `merge`, `vacuum`, `checkpoint`, `mark_wal_truncated`) so concurrent writer-thread seals and background-pool merges never clobber one another.
    - Tombstone state inside the coordinator is monotonic per publication epoch: a concurrent `SealCommit` whose snapshot was taken before a committed merge finished publishing into `CoreLsmIndex` (including the commit-to-publication window) **must not** resurrect tombstones already retired by that merge.

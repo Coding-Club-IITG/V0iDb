@@ -473,24 +473,125 @@ TEST_F(MergeTest, CompositeVectorStoreReusesAndBoundsNonContiguousScratchMemory)
         refs->push_back(SurvivingRowRef{1U, r, 101U + r});
     }
 
+    // 1. Tiny budget (128 B = exact fit for one 2-row block: 2 * 32 + 64 alignment):
+    //    Retaining block(0, 2) while requesting block(2, 2) must keep the first view valid
+    //    and safely refuse the second with resource_exhausted (no eviction / no UAF).
+    {
+        constexpr std::size_t kTinyBudget = 128U;
+        CompositeVectorStore tiny_store({dim, stride}, guards, refs, kTinyBudget);
+        auto b1 = tiny_store.block(0U, 2U);
+        ASSERT_TRUE(b1.ok()) << b1.status().message();
+        const std::vector<std::uint8_t> b1_expected(b1.value().data.begin(), b1.value().data.end());
+        EXPECT_EQ(b1_expected[0], 1U);
+        EXPECT_EQ(b1_expected[stride], 1U);
+
+        auto b2 = tiny_store.block(2U, 2U);
+        EXPECT_FALSE(b2.ok());
+        EXPECT_EQ(b2.status().code(), StatusCode::resource_exhausted);
+        EXPECT_LE(tiny_store.cached_scratch_bytes(), kTinyBudget);
+        EXPECT_EQ(std::vector<std::uint8_t>(b1.value().data.begin(), b1.value().data.end()),
+                  b1_expected);
+    }
+
+    // 2. Contiguous zero-copy blocks bypass the scratch pool even with zero budget.
+    {
+        auto contig_refs = std::make_shared<std::vector<SurvivingRowRef>>();
+        for (RowId r = 0; r < 6; ++r) {
+            contig_refs->push_back(SurvivingRowRef{0U, r, r + 1U});
+        }
+        CompositeVectorStore zero_budget({dim, stride}, guards, contig_refs, 0U);
+        auto cblk = zero_budget.block(0U, 4U);
+        ASSERT_TRUE(cblk.ok()) << cblk.status().message();
+        EXPECT_EQ(cblk.value().data[0], 1U);
+        EXPECT_EQ(cblk.value().data[std::size_t{3} * stride], 4U);
+        EXPECT_EQ(zero_budget.cached_block_count(), 0U);
+    }
+
+    // 3. Medium budget (512 B): exact-key reuse, retained views across distinct requests,
+    //    clean resource_exhausted once budget fills, and concurrent read safety.
     constexpr std::size_t kScratchBudget = 512U;
     CompositeVectorStore store({dim, stride}, guards, refs, kScratchBudget);
 
     // Repeated lookups of the exact same (first, count) must hit cache (1 block allocated).
+    VectorBlock first_block{};
+    std::vector<std::uint8_t> first_expected;
     for (int i = 0; i < 20; ++i) {
         auto blk = store.block(0U, 2U);
         ASSERT_TRUE(blk.ok());
         EXPECT_EQ(blk.value().rows, 2U);
+        if (i == 0) {
+            first_block = blk.value();
+            first_expected.assign(first_block.data.begin(), first_block.data.end());
+        } else {
+            EXPECT_EQ(blk.value().data.data(), first_block.data.data());
+        }
     }
     EXPECT_EQ(store.cached_block_count(), 1U);
 
-    // Streaming across distinct non-contiguous blocks stays strictly within kScratchBudget.
+    // Retain every successful block view while streaming distinct non-contiguous blocks.
+    struct RetainedBlock {
+        VectorBlock view;
+        std::vector<std::uint8_t> expected;
+    };
+    std::vector<RetainedBlock> retained;
+    bool saw_refusal = false;
     for (RowId start = 0; start + 4U <= store.size(); start += 2U) {
         auto blk = store.block(start, 4U);
-        ASSERT_TRUE(blk.ok());
-        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(blk.value().data.data()) % block_alignment, 0U);
-        EXPECT_LE(store.cached_scratch_bytes(), kScratchBudget);
+        if (blk.ok()) {
+            EXPECT_EQ(reinterpret_cast<std::uintptr_t>(blk.value().data.data()) % block_alignment,
+                      0U);
+            EXPECT_LE(store.cached_scratch_bytes(), kScratchBudget);
+            retained.push_back(RetainedBlock{
+                blk.value(),
+                std::vector<std::uint8_t>(blk.value().data.begin(), blk.value().data.end()),
+            });
+        } else {
+            EXPECT_EQ(blk.status().code(), StatusCode::resource_exhausted);
+            saw_refusal = true;
+        }
     }
+    EXPECT_TRUE(saw_refusal);
+    EXPECT_EQ(std::vector<std::uint8_t>(first_block.data.begin(), first_block.data.end()),
+              first_expected);
+    for (const auto& r : retained) {
+        EXPECT_EQ(std::vector<std::uint8_t>(r.view.data.begin(), r.view.data.end()), r.expected);
+    }
+
+    // Concurrent requests across threads must stay within budget and keep views intact.
+    CompositeVectorStore conc_store({dim, stride}, guards, refs, kScratchBudget);
+    std::vector<std::thread> readers;
+    readers.reserve(4U);
+    std::atomic<bool> conc_ok{true};
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&, t]() {
+            std::vector<RetainedBlock> local;
+            for (RowId start = static_cast<RowId>((t * 2) % 10); start + 2U <= conc_store.size();
+                 start += 2U) {
+                auto blk = conc_store.block(start, 2U);
+                if (!blk.ok()) {
+                    if (blk.status().code() != StatusCode::resource_exhausted) {
+                        conc_ok.store(false, std::memory_order_relaxed);
+                    }
+                    continue;
+                }
+                local.push_back(RetainedBlock{
+                    blk.value(),
+                    std::vector<std::uint8_t>(blk.value().data.begin(), blk.value().data.end()),
+                });
+            }
+            for (const auto& r : local) {
+                if (std::vector<std::uint8_t>(r.view.data.begin(), r.view.data.end()) !=
+                    r.expected) {
+                    conc_ok.store(false, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& th : readers) {
+        th.join();
+    }
+    EXPECT_TRUE(conc_ok.load());
+    EXPECT_LE(conc_store.cached_scratch_bytes(), kScratchBudget);
 }
 
 } // namespace
