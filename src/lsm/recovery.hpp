@@ -44,6 +44,9 @@ struct RecoveryOptions {
     bool verify_segments_on_open = true;
     std::size_t max_retained_checkpoints = 4;
     std::optional<std::uint64_t> restore_checkpoint_id;
+    // Must remain false in production. Only set true in tests injecting virtual
+    // in-memory segment doubles without on-disk segment files.
+    bool allow_virtual_segments_for_testing = false;
 };
 
 struct RecoveredIndex {
@@ -56,20 +59,27 @@ struct RecoveredIndex {
 };
 
 // Removes orphaned .tmp files, unpublished staging directories, pending obsolete
-// directories, and unreferenced segment directories absent from committed_manifest.
-[[nodiscard]] StatusOr<std::size_t>
-cleanup_orphaned_storage(const std::filesystem::path& index_dir,
-                         const GlobalManifest& committed_manifest);
+// directories, and unreferenced segment directories absent from committed_manifest
+// and any protected checkpoint segment directories.
+[[nodiscard]] StatusOr<std::size_t> cleanup_orphaned_storage(
+    const std::filesystem::path& index_dir, const GlobalManifest& committed_manifest,
+    std::span<const std::string> protected_relative_dirs = {});
 
 // Opens or recovers an index from index_dir, validates persistent configuration,
-// cleans orphaned outputs, restores segments + tombstones + cascade, and replays
-// outstanding WAL records without re-logging them.
+// verifies segments, restores tombstones + cascade, replays outstanding WAL records
+// without re-logging them, and then cleans orphaned storage.
 [[nodiscard]] StatusOr<RecoveredIndex> recover_lsm_index(RecoveryOptions options);
 
-// Creates a retained checkpoint of the durable manifest state. WAL truncation
-// is only performed up to safe_durable_lsn (never past unsealed active writes).
+// Creates a retained checkpoint of the durable manifest state. Rejects requests
+// whose safe_durable_lsn exceeds durable manifest wal_checkpoint_lsn.
 [[nodiscard]] StatusOr<CheckpointEntry>
 create_durable_checkpoint(PersistenceCoordinator& coordinator, Wal& wal, Lsn safe_durable_lsn,
                           bool truncate_wal_to_safe_lsn = false);
+
+// Convenience overload computing the safe durable boundary directly from index
+// and coordinator state (never truncating unsealed active operations).
+[[nodiscard]] StatusOr<CheckpointEntry>
+create_durable_checkpoint(PersistenceCoordinator& coordinator, Wal& wal, const CoreLsmIndex& index,
+                          bool truncate_wal_to_durable_lsn = false);
 
 } // namespace vdb::lsm

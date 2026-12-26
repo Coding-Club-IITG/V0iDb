@@ -18,11 +18,13 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <filesystem>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <span>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace vdb::lsm {
@@ -34,12 +36,18 @@ struct SurvivingRowRef {
 };
 
 // Zero-copy VectorStore view over pinned SegmentRead guards for surviving rows.
+// Non-contiguous/cross-segment block() spans are assembled into a bounded LRU
+// cache of 64-byte-aligned buffers so repeated accesses reuse memory and large
+// merges stay within max_scratch_bytes.
 class CompositeVectorStore final : public VectorStore {
   public:
+    static constexpr std::size_t kDefaultMaxScratchBytes = 32ULL * 1024ULL * 1024ULL;
+
     // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
     CompositeVectorStore(std::uint32_t dimension, std::uint32_t stride,
                          std::shared_ptr<const std::vector<std::unique_ptr<SegmentRead>>> guards,
-                         std::shared_ptr<const std::vector<SurvivingRowRef>> rows);
+                         std::shared_ptr<const std::vector<SurvivingRowRef>> rows,
+                         std::size_t max_scratch_bytes = kDefaultMaxScratchBytes);
 
     [[nodiscard]] std::uint64_t size() const noexcept override;
     [[nodiscard]] std::uint32_t dimension() const noexcept override;
@@ -48,18 +56,40 @@ class CompositeVectorStore final : public VectorStore {
     [[nodiscard]] StatusOr<VectorBlock> block(RowId first, std::size_t count) const override;
     [[nodiscard]] StatusOr<VecId> id(RowId row) const override;
 
+    [[nodiscard]] std::size_t cached_block_count() const;
+    [[nodiscard]] std::size_t cached_scratch_bytes() const;
+
   private:
+    struct BlockKey {
+        RowId first = 0;
+        std::size_t count = 0;
+        bool operator==(const BlockKey& other) const noexcept = default;
+    };
+
+    struct BlockKeyHash {
+        std::size_t operator()(const BlockKey& k) const noexcept {
+            const std::size_t h1 = std::hash<RowId>{}(k.first);
+            const std::size_t h2 = std::hash<std::size_t>{}(k.count);
+            return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6U) + (h1 >> 2U));
+        }
+    };
+
     struct AlignedBlockBuffer {
+        BlockKey key;
         std::vector<std::uint8_t> storage;
         std::span<const std::uint8_t> aligned_view;
     };
 
     std::uint32_t dimension_;
     std::uint32_t stride_;
+    std::size_t max_scratch_bytes_;
     std::shared_ptr<const std::vector<std::unique_ptr<SegmentRead>>> guards_;
     std::shared_ptr<const std::vector<SurvivingRowRef>> rows_;
     mutable std::mutex scratch_mu_;
-    mutable std::deque<AlignedBlockBuffer> scratch_blocks_;
+    mutable std::list<AlignedBlockBuffer> scratch_lru_;
+    mutable std::unordered_map<BlockKey, std::list<AlignedBlockBuffer>::iterator, BlockKeyHash>
+        scratch_index_;
+    mutable std::size_t current_scratch_bytes_ = 0;
 };
 
 // Zero-copy MetadataStore view borrowing bytes directly from pinned SegmentRead guards.
@@ -97,6 +127,8 @@ struct PersistentMergeBackendOptions {
     ThreadPool* background_pool = nullptr;
     std::shared_ptr<PersistenceCoordinator> coordinator;
     bool verify_on_disk_output = true;
+    // Production mode rejects non-empty merges unless builder emits valid on-disk files.
+    bool require_on_disk_segments = true;
 };
 
 // Production MergeBackend:

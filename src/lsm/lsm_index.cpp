@@ -90,10 +90,12 @@ bool is_scheduling_on_this_thread(const void* state_ptr) noexcept {
 struct CoreLsmIndex::CoreState {
     CoreState(Config cfg, Cascade cascade_init, MutableSegmentFactory factory,
               std::shared_ptr<Wal> wal_handle, ThreadPool* pool,
-              std::shared_ptr<MergeBackend> backend, SealPersistence on_seal)
+              std::shared_ptr<MergeBackend> backend, SealPersistence on_seal,
+              CoreLsmPersistenceHooks hooks_in)
         : config(cfg), active_factory(std::move(factory)), wal(std::move(wal_handle)),
           background_pool(pool), merge_backend(std::move(backend)),
-          seal_persistence(std::move(on_seal)), cascade(std::move(cascade_init)) {}
+          seal_persistence(std::move(on_seal)), hooks(std::move(hooks_in)),
+          cascade(std::move(cascade_init)) {}
 
     const Config config;
     MutableSegmentFactory active_factory;
@@ -101,6 +103,7 @@ struct CoreLsmIndex::CoreState {
     ThreadPool* background_pool;
     std::shared_ptr<MergeBackend> merge_backend;
     SealPersistence seal_persistence;
+    CoreLsmPersistenceHooks hooks;
 
     mutable std::mutex mu;
     std::condition_variable cv;
@@ -117,6 +120,9 @@ struct CoreLsmIndex::CoreState {
     std::unordered_map<SegmentId, SealedSegmentRecord> sealed_segments;
     // Maps every physically present external ID (including tombstoned IDs) to its segment.
     std::unordered_map<VecId, SegmentId> id_owner;
+    // Tracks delete LSN watermarks for IDs already reclaimed by durable merge/vacuum
+    // above durable_wal_lsn so WAL replay skips already-incorporated deletes cleanly.
+    std::unordered_map<VecId, Lsn> reclaimed_watermarks;
     // Lock order: CoreState::mu -> TombstoneSet::writer_mutex_ -> TombstoneSet::publish_mutex_.
     // current_tombstones caches the latest coherent published generation under CoreState::mu.
     TombstoneSet tombstones;
@@ -124,6 +130,7 @@ struct CoreLsmIndex::CoreState {
 
     Lsn last_wal_lsn = 0;
     Lsn last_flushed_lsn = 0;
+    Lsn durable_wal_lsn = 0;
 
     bool poisoned = false;
     Status poison_status;
@@ -163,7 +170,8 @@ CoreLsmIndex::~CoreLsmIndex() {
     begin_shutdown_noexcept();
 }
 
-StatusOr<std::unique_ptr<CoreLsmIndex>> CoreLsmIndex::create(CoreLsmDependencies dependencies) {
+StatusOr<std::unique_ptr<CoreLsmIndex>> CoreLsmIndex::create(CoreLsmDependencies dependencies,
+                                                              CoreLsmPersistenceHooks hooks) {
     if (auto status = validate_config_local(dependencies.config); !status.ok()) {
         return status;
     }
@@ -191,7 +199,8 @@ StatusOr<std::unique_ptr<CoreLsmIndex>> CoreLsmIndex::create(CoreLsmDependencies
     auto state = std::make_shared<CoreState>(
         dependencies.config, std::move(cascade_or).value(), std::move(dependencies.active_factory),
         std::move(dependencies.wal), dependencies.background_pool,
-        std::move(dependencies.merge_backend), std::move(dependencies.seal_persistence));
+        std::move(dependencies.merge_backend), std::move(dependencies.seal_persistence),
+        std::move(hooks));
 
     auto initial_tombstones_or = state->tombstones.snapshot();
     if (!initial_tombstones_or.ok()) {
@@ -220,7 +229,8 @@ StatusOr<std::unique_ptr<CoreLsmIndex>> CoreLsmIndex::create(CoreLsmDependencies
 }
 
 StatusOr<std::unique_ptr<CoreLsmIndex>> CoreLsmIndex::restore(CoreLsmDependencies dependencies,
-                                                               CoreLsmRestoreState recovered) {
+                                                               CoreLsmRestoreState recovered,
+                                                               CoreLsmPersistenceHooks hooks) {
     if (auto status = validate_config_local(dependencies.config); !status.ok()) {
         return status;
     }
@@ -251,7 +261,8 @@ StatusOr<std::unique_ptr<CoreLsmIndex>> CoreLsmIndex::restore(CoreLsmDependencie
     auto state = std::make_shared<CoreState>(
         dependencies.config, std::move(cascade_or).value(), std::move(dependencies.active_factory),
         std::move(dependencies.wal), dependencies.background_pool,
-        std::move(dependencies.merge_backend), std::move(dependencies.seal_persistence));
+        std::move(dependencies.merge_backend), std::move(dependencies.seal_persistence),
+        std::move(hooks));
 
     if (!recovered.tombstone_ids.empty()) {
         if (auto st = state->tombstones.add_batch(recovered.tombstone_ids); !st.ok()) {
@@ -303,6 +314,13 @@ StatusOr<std::unique_ptr<CoreLsmIndex>> CoreLsmIndex::restore(CoreLsmDependencie
     state->next_segment_id = std::max(recovered.next_segment_id, max_restored_id + 1U);
     state->last_wal_lsn = recovered.wal_checkpoint_lsn;
     state->last_flushed_lsn = std::max(recovered.wal_flushed_lsn, recovered.wal_checkpoint_lsn);
+    state->durable_wal_lsn = recovered.wal_checkpoint_lsn;
+    for (const auto& wm : recovered.reclaimed_watermarks) {
+        if (wm.wal_lsn > state->durable_wal_lsn) {
+            state->reclaimed_watermarks[wm.id] =
+                std::max(state->reclaimed_watermarks[wm.id], wm.wal_lsn);
+        }
+    }
 
     const SegmentId fresh_active_id = state->next_segment_id++;
     auto active_or = state->active_factory(fresh_active_id);
@@ -499,6 +517,8 @@ Status CoreLsmIndex::seal_active_segment() {
     Lsn sealed_through_lsn = 0;
     std::uint64_t live_vectors = 0;
     std::shared_ptr<const Tombstones> tombstones;
+    std::uint64_t seal_token = 0;
+    bool has_seal_token = false;
     {
         std::lock_guard<std::mutex> lock(state_->mu);
         if (state_->shutting_down) {
@@ -515,6 +535,10 @@ Status CoreLsmIndex::seal_active_segment() {
         sealed_through_lsn = state_->last_wal_lsn;
         live_vectors = state_->active_live_vectors;
         tombstones = state_->current_tombstones;
+        if (state_->hooks.begin_seal_token) {
+            seal_token = state_->hooks.begin_seal_token();
+            has_seal_token = true;
+        }
     }
 
     auto sealed_or = old_active->finalize();
@@ -536,8 +560,11 @@ Status CoreLsmIndex::seal_active_segment() {
         return err;
     }
 
+    const bool has_seal_persist =
+        static_cast<bool>(state_->hooks.seal_persistence_with_token) ||
+        static_cast<bool>(state_->seal_persistence);
     bool truncate_safe = false;
-    if (state_->seal_persistence) {
+    if (has_seal_persist) {
         if (sealed_through_lsn > 0) {
             if (auto status = state_->wal->flush(sealed_through_lsn); !status.ok()) {
                 std::lock_guard<std::mutex> lock(state_->mu);
@@ -549,14 +576,33 @@ Status CoreLsmIndex::seal_active_segment() {
             state_->last_flushed_lsn = std::max(state_->last_flushed_lsn, sealed_through_lsn);
         }
         const SealCommit commit{old_id, sealed, sealed_through_lsn, live_vectors, tombstones};
-        if (auto status = state_->seal_persistence(commit); !status.ok()) {
+        const Status persist_status =
+            (has_seal_token && state_->hooks.seal_persistence_with_token)
+                ? state_->hooks.seal_persistence_with_token(commit, seal_token)
+                : state_->seal_persistence(commit);
+        if (!persist_status.ok()) {
             // old_active is already finalized (immutable); keep it readable and poison writes.
             std::lock_guard<std::mutex> lock(state_->mu);
-            state_->poison_locked(status);
+            state_->poison_locked(persist_status);
             state_->cv.notify_all();
-            return status;
+            return persist_status;
         }
         truncate_safe = sealed_through_lsn > 0;
+    }
+
+    if (state_->hooks.seal_segment_tracker) {
+        auto tracked_or = state_->hooks.seal_segment_tracker(old_id, std::move(sealed));
+        if (!tracked_or.ok() || !tracked_or.value()) {
+            const Status err =
+                !tracked_or.ok()
+                    ? tracked_or.status()
+                    : Status{StatusCode::internal, "seal_segment_tracker returned null segment"};
+            std::lock_guard<std::mutex> lock(state_->mu);
+            state_->poison_locked(err);
+            state_->cv.notify_all();
+            return err;
+        }
+        sealed = std::move(tracked_or).value();
     }
 
     SegmentId new_active_id = 0;
@@ -569,6 +615,13 @@ Status CoreLsmIndex::seal_active_segment() {
             state_->poison_locked(register_status);
             state_->cv.notify_all();
             return register_status;
+        }
+
+        if (has_seal_persist) {
+            state_->durable_wal_lsn = std::max(state_->durable_wal_lsn, sealed_through_lsn);
+            std::erase_if(state_->reclaimed_watermarks, [&](const auto& kv) {
+                return kv.second <= state_->durable_wal_lsn;
+            });
         }
 
         SealedSegmentRecord rec;
@@ -593,6 +646,14 @@ Status CoreLsmIndex::seal_active_segment() {
             state_->poison_locked(truncate_status);
             state_->cv.notify_all();
             return truncate_status;
+        }
+        if (state_->hooks.on_wal_truncated) {
+            if (auto rec_st = state_->hooks.on_wal_truncated(sealed_through_lsn); !rec_st.ok()) {
+                std::lock_guard<std::mutex> lock(state_->mu);
+                state_->poison_locked(rec_st);
+                state_->cv.notify_all();
+                return rec_st;
+            }
         }
     }
 
@@ -817,6 +878,12 @@ Status CoreLsmIndex::replay_record(const WalRecordView& record) {
             return state_->poison_status;
         }
         if (!state_->id_owner.contains(record.id)) {
+            const auto wm_it = state_->reclaimed_watermarks.find(record.id);
+            if (wm_it != state_->reclaimed_watermarks.end() && record.sequence <= wm_it->second) {
+                state_->last_wal_lsn = std::max(state_->last_wal_lsn, record.sequence);
+                state_->last_flushed_lsn = std::max(state_->last_flushed_lsn, record.sequence);
+                return {};
+            }
             return {StatusCode::not_found, "replayed remove references unknown vector id"};
         }
         state_->last_flushed_lsn = std::max(state_->last_flushed_lsn, record.sequence);
@@ -1004,6 +1071,7 @@ Status CoreLsmIndex::schedule_vacuum(SegmentId segment_id) {
         spec.output_id = state_->next_segment_id++;
         spec.output_level = job.output_level;
         spec.tombstones = state_->current_tombstones;
+        spec.snapshot_wal_lsn = state_->last_wal_lsn;
         spec.inputs.push_back(
             MergeInputSegment{seg_it->second.segment, segment_id, job.input_level});
         ++state_->active_submissions;
@@ -1145,6 +1213,7 @@ Status CoreLsmIndex::schedule_ready_merges(const std::shared_ptr<CoreState>& sta
             spec.output_id = state->next_segment_id++;
             spec.output_level = job.output_level;
             spec.tombstones = state->current_tombstones;
+            spec.snapshot_wal_lsn = state->last_wal_lsn;
             spec.inputs.reserve(job.input_ids.size());
             for (const SegmentId input_id : job.input_ids) {
                 const auto seg_it = state->sealed_segments.find(input_id);
@@ -1407,6 +1476,16 @@ Status CoreLsmIndex::apply_merge_result(const std::shared_ptr<CoreState>& state,
             }
         }
 
+        if (result.reclaimed_through_lsn > state->durable_wal_lsn) {
+            for (const VecId rec_id : reclaimed_vec) {
+                auto& entry = state->reclaimed_watermarks[rec_id];
+                entry = std::max(entry, result.reclaimed_through_lsn);
+            }
+        }
+        if (state->hooks.on_merge_published) {
+            state->hooks.on_merge_published(spec.job_id);
+        }
+
         state->last_merge_status = {};
         state->cv.notify_all();
         return {};
@@ -1474,6 +1553,11 @@ Lsn CoreLsmIndex::last_wal_lsn() const {
 Lsn CoreLsmIndex::last_flushed_lsn() const {
     std::lock_guard<std::mutex> lock(state_->mu);
     return state_->last_flushed_lsn;
+}
+
+Lsn CoreLsmIndex::durable_wal_lsn() const {
+    std::lock_guard<std::mutex> lock(state_->mu);
+    return state_->durable_wal_lsn;
 }
 
 bool CoreLsmIndex::is_poisoned() const {

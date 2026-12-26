@@ -65,8 +65,9 @@ class PlatformFileAccess final : public vdb::segment_io::FileAccess {
 CompositeVectorStore::CompositeVectorStore(
     std::uint32_t dimension, std::uint32_t stride,
     std::shared_ptr<const std::vector<std::unique_ptr<SegmentRead>>> guards,
-    std::shared_ptr<const std::vector<SurvivingRowRef>> rows)
-    : dimension_(dimension), stride_(stride), guards_(std::move(guards)), rows_(std::move(rows)) {}
+    std::shared_ptr<const std::vector<SurvivingRowRef>> rows, std::size_t max_scratch_bytes)
+    : dimension_(dimension), stride_(stride), max_scratch_bytes_(max_scratch_bytes),
+      guards_(std::move(guards)), rows_(std::move(rows)) {}
 
 std::uint64_t CompositeVectorStore::size() const noexcept {
     return rows_->size();
@@ -111,6 +112,15 @@ StatusOr<VectorBlock> CompositeVectorStore::block(RowId first, std::size_t count
         return (*guards_)[head.guard_index]->vectors().block(head.local_row, count);
     }
 
+    const BlockKey key{first, count};
+    {
+        std::lock_guard<std::mutex> lock(scratch_mu_);
+        if (const auto it = scratch_index_.find(key); it != scratch_index_.end()) {
+            scratch_lru_.splice(scratch_lru_.begin(), scratch_lru_, it->second);
+            return VectorBlock{it->second->aligned_view, count, dimension_, stride_};
+        }
+    }
+
     if (count > std::numeric_limits<std::size_t>::max() / stride_) {
         return Status{StatusCode::resource_exhausted, "composite block byte size overflow"};
     }
@@ -121,33 +131,71 @@ StatusOr<VectorBlock> CompositeVectorStore::block(RowId first, std::size_t count
 
     try {
         AlignedBlockBuffer buf;
+        buf.key = key;
         buf.storage.resize(total_bytes + block_alignment);
         const auto raw_addr = reinterpret_cast<std::uintptr_t>(buf.storage.data());
         const std::size_t misalign = raw_addr % block_alignment;
         const std::size_t shift = misalign == 0U ? 0U : (block_alignment - misalign);
         std::uint8_t* aligned_ptr = buf.storage.data() + shift;
 
-        for (std::size_t i = 0; i < count; ++i) {
-            const SurvivingRowRef& ref = (*rows_)[std::size_t{first} + i];
-            auto view_or = (*guards_)[ref.guard_index]->vectors().at(ref.local_row);
-            if (!view_or.ok()) {
-                return view_or.status();
+        std::size_t offset_rows = 0;
+        while (offset_rows < count) {
+            const SurvivingRowRef& run_head = (*rows_)[std::size_t{first} + offset_rows];
+            std::size_t run_len = 1;
+            while (offset_rows + run_len < count) {
+                const SurvivingRowRef& next_ref =
+                    (*rows_)[std::size_t{first} + offset_rows + run_len];
+                if (next_ref.guard_index != run_head.guard_index ||
+                    next_ref.local_row != static_cast<RowId>(run_head.local_row + run_len)) {
+                    break;
+                }
+                ++run_len;
             }
-            if (view_or.value().size() != stride_) {
+            auto run_blk_or =
+                (*guards_)[run_head.guard_index]->vectors().block(run_head.local_row, run_len);
+            if (!run_blk_or.ok()) {
+                return run_blk_or.status();
+            }
+            const std::size_t expected_run_bytes = run_len * stride_;
+            if (run_blk_or.value().data.size() != expected_run_bytes) {
                 return Status{StatusCode::invalid_argument,
-                              "composite source row view size does not match stride"};
+                              "composite source run size does not match stride"};
             }
-            std::copy(view_or.value().begin(), view_or.value().end(),
-                      aligned_ptr + static_cast<std::ptrdiff_t>(i * stride_));
+            std::copy(run_blk_or.value().data.begin(), run_blk_or.value().data.end(),
+                      aligned_ptr + static_cast<std::ptrdiff_t>(offset_rows * stride_));
+            offset_rows += run_len;
         }
         buf.aligned_view = std::span<const std::uint8_t>(aligned_ptr, total_bytes);
 
         std::lock_guard<std::mutex> lock(scratch_mu_);
-        scratch_blocks_.push_back(std::move(buf));
-        return VectorBlock{scratch_blocks_.back().aligned_view, count, dimension_, stride_};
+        if (const auto existing = scratch_index_.find(key); existing != scratch_index_.end()) {
+            scratch_lru_.splice(scratch_lru_.begin(), scratch_lru_, existing->second);
+            return VectorBlock{existing->second->aligned_view, count, dimension_, stride_};
+        }
+        const std::size_t entry_bytes = buf.storage.size();
+        scratch_lru_.push_front(std::move(buf));
+        scratch_index_[key] = scratch_lru_.begin();
+        current_scratch_bytes_ += entry_bytes;
+        while (current_scratch_bytes_ > max_scratch_bytes_ && scratch_lru_.size() > 1U) {
+            const AlignedBlockBuffer& victim = scratch_lru_.back();
+            current_scratch_bytes_ -= victim.storage.size();
+            scratch_index_.erase(victim.key);
+            scratch_lru_.pop_back();
+        }
+        return VectorBlock{scratch_lru_.front().aligned_view, count, dimension_, stride_};
     } catch (const std::bad_alloc&) {
         return Status{StatusCode::resource_exhausted, "unable to allocate composite block"};
     }
+}
+
+std::size_t CompositeVectorStore::cached_block_count() const {
+    std::lock_guard<std::mutex> lock(scratch_mu_);
+    return scratch_lru_.size();
+}
+
+std::size_t CompositeVectorStore::cached_scratch_bytes() const {
+    std::lock_guard<std::mutex> lock(scratch_mu_);
+    return current_scratch_bytes_;
 }
 
 StatusOr<VecId> CompositeVectorStore::id(RowId row) const {
@@ -308,6 +356,7 @@ MergeTaskResult PersistentMergeBackend::execute(const MergeTaskSpec& spec) {
     }
     CompositeMergeView view = std::move(view_or).value();
     result.reclaimed_ids = std::move(view.reclaimed_ids);
+    result.reclaimed_through_lsn = spec.snapshot_wal_lsn;
 
     std::vector<SegmentId> retired_ids;
     retired_ids.reserve(spec.inputs.size());
@@ -317,14 +366,15 @@ MergeTaskResult PersistentMergeBackend::execute(const MergeTaskSpec& spec) {
 
     if (view.surviving_count == 0U) {
         MergePublishRequest req;
+        req.job_id = spec.job_id;
         req.retired_input_ids = std::move(retired_ids);
         req.reclaimed_ids = result.reclaimed_ids;
+        req.reclaimed_through_lsn = spec.snapshot_wal_lsn;
         req.next_segment_id_hint = spec.output_id + 1U;
-        if (auto st = options_.coordinator->commit_merge(req); !st.ok()) {
-            const bool post_replace = st.message().find("after_replace") != std::string::npos;
-            result.state = post_replace ? MergeOutcomeState::failed_after_commit
-                                        : MergeOutcomeState::failed_before_commit;
-            result.status = st;
+        const MergeCommitResult commit_res = options_.coordinator->commit_merge_with_outcome(req);
+        if (!commit_res.status.ok()) {
+            result.state = commit_res.outcome;
+            result.status = commit_res.status;
             return result;
         }
         result.state = MergeOutcomeState::succeeded_committed;
@@ -381,7 +431,7 @@ MergeTaskResult PersistentMergeBackend::execute(const MergeTaskSpec& spec) {
     std::filesystem::path tracked_dir;
 
     if (has_on_disk_segment) {
-        if (options_.verify_on_disk_output) {
+        if (options_.verify_on_disk_output || options_.require_on_disk_segments) {
             PlatformFileAccess files;
             if (auto st = vdb::segment_io::verify_segment_files(staging_dir, files); !st.ok()) {
                 cleanup_dir(staging_dir);
@@ -407,6 +457,12 @@ MergeTaskResult PersistentMergeBackend::execute(const MergeTaskSpec& spec) {
         }
         replacement = std::move(reopened_or).value();
         tracked_dir = final_dir;
+    } else if (options_.require_on_disk_segments) {
+        cleanup_dir(staging_dir);
+        result.state = MergeOutcomeState::failed_before_commit;
+        result.status = {StatusCode::failed_precondition,
+                         "production merge requires builder to write on-disk segment files"};
+        return result;
     } else {
         cleanup_dir(staging_dir);
     }
@@ -414,8 +470,10 @@ MergeTaskResult PersistentMergeBackend::execute(const MergeTaskSpec& spec) {
     replacement = options_.coordinator->track_segment_lifetime(std::move(replacement), tracked_dir);
 
     MergePublishRequest req;
+    req.job_id = spec.job_id;
     req.retired_input_ids = std::move(retired_ids);
     req.reclaimed_ids = result.reclaimed_ids;
+    req.reclaimed_through_lsn = spec.snapshot_wal_lsn;
     req.next_segment_id_hint = spec.output_id + 1U;
     req.replacement = GlobalSegmentEntry{
         .id = spec.output_id,
@@ -425,15 +483,14 @@ MergeTaskResult PersistentMergeBackend::execute(const MergeTaskSpec& spec) {
         .relative_dir = options_.coordinator->segment_relative_dir(spec.output_id),
     };
 
-    if (auto st = options_.coordinator->commit_merge(req); !st.ok()) {
-        const bool post_replace = st.message().find("after_replace") != std::string::npos;
-        if (!post_replace && !tracked_dir.empty()) {
+    const MergeCommitResult commit_res = options_.coordinator->commit_merge_with_outcome(req);
+    if (!commit_res.status.ok()) {
+        if (commit_res.outcome == MergeOutcomeState::failed_before_commit && !tracked_dir.empty()) {
             replacement.reset();
             cleanup_dir(tracked_dir);
         }
-        result.state = post_replace ? MergeOutcomeState::failed_after_commit
-                                    : MergeOutcomeState::failed_before_commit;
-        result.status = st;
+        result.state = commit_res.outcome;
+        result.status = commit_res.status;
         return result;
     }
 

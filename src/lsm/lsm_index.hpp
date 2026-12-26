@@ -56,6 +56,7 @@ struct MergeTaskSpec {
     SegmentId output_id = 0;
     std::uint32_t output_level = 0;
     std::shared_ptr<const Tombstones> tombstones;
+    Lsn snapshot_wal_lsn = 0;
 };
 
 enum class MergeOutcomeState : std::uint8_t {
@@ -72,6 +73,7 @@ struct MergeTaskResult {
     bool empty_replacement = false;
     // External IDs physically dropped from inputs (must be currently tombstoned).
     std::vector<VecId> reclaimed_ids;
+    Lsn reclaimed_through_lsn = 0;
 };
 
 // Seam implemented in production by Rishabh's merge/manifest module, and in tests
@@ -93,11 +95,32 @@ struct CoreLsmDependencies {
     SealPersistence seal_persistence;
 };
 
+struct CoreLsmPersistenceHooks {
+    using SealTokenProvider = std::function<std::uint64_t()>;
+    using SealCommitWithToken =
+        std::function<Status(const SealCommit&, std::uint64_t seal_token)>;
+    using SealSegmentTracker = std::function<StatusOr<std::shared_ptr<const Segment>>(
+        SegmentId id, std::shared_ptr<const Segment> sealed)>;
+    using MergePublicationAck = std::function<void(MergeJobId job_id)>;
+    using WalTruncationRecorder = std::function<Status(Lsn through)>;
+
+    SealTokenProvider begin_seal_token;
+    SealCommitWithToken seal_persistence_with_token;
+    SealSegmentTracker seal_segment_tracker;
+    MergePublicationAck on_merge_published;
+    WalTruncationRecorder on_wal_truncated;
+};
+
 struct CoreLsmRestoredSegment {
     SegmentId id = 0;
     std::uint32_t level = 0;
     std::shared_ptr<const Segment> segment;
     std::vector<VecId> physical_ids;
+};
+
+struct CoreLsmRestoredReclaimWatermark {
+    VecId id = 0;
+    Lsn wal_lsn = 0;
 };
 
 struct CoreLsmRestoreState {
@@ -106,6 +129,7 @@ struct CoreLsmRestoreState {
     Lsn wal_flushed_lsn = 0;
     std::vector<VecId> tombstone_ids;
     std::vector<CoreLsmRestoredSegment> sealed_segments;
+    std::vector<CoreLsmRestoredReclaimWatermark> reclaimed_watermarks;
 };
 
 struct SealedSegmentSummary {
@@ -118,9 +142,11 @@ struct SealedSegmentSummary {
 
 class CoreLsmIndex final : public LsmIndex {
   public:
-    static StatusOr<std::unique_ptr<CoreLsmIndex>> create(CoreLsmDependencies dependencies);
+    static StatusOr<std::unique_ptr<CoreLsmIndex>> create(CoreLsmDependencies dependencies,
+                                                          CoreLsmPersistenceHooks hooks = {});
     static StatusOr<std::unique_ptr<CoreLsmIndex>> restore(CoreLsmDependencies dependencies,
-                                                            CoreLsmRestoreState recovered);
+                                                           CoreLsmRestoreState recovered,
+                                                           CoreLsmPersistenceHooks hooks = {});
 
     CoreLsmIndex(const CoreLsmIndex&) = delete;
     CoreLsmIndex& operator=(const CoreLsmIndex&) = delete;
@@ -159,6 +185,7 @@ class CoreLsmIndex final : public LsmIndex {
     [[nodiscard]] Status last_merge_status() const;
     [[nodiscard]] Lsn last_wal_lsn() const;
     [[nodiscard]] Lsn last_flushed_lsn() const;
+    [[nodiscard]] Lsn durable_wal_lsn() const;
     [[nodiscard]] bool is_poisoned() const;
 
   private:
