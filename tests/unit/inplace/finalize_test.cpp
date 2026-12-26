@@ -1,3 +1,4 @@
+#include "active_state.hpp"
 #include "finalize.hpp"
 #include "segment_store.hpp"
 
@@ -20,7 +21,8 @@ Status read_error() {
 }
 
 struct Vectors final : VectorStore {
-    alignas(block_alignment) std::array<std::uint8_t, 128> bytes{};
+    using AlignedBytes = std::vector<std::uint8_t, detail::BlockAllocator<std::uint8_t>>;
+    AlignedBytes bytes = AlignedBytes(128);
     std::array<VecId, 4> ids{0xffffffffffffffffULL, 5, 0x20000000000001ULL, 3};
     std::uint64_t count = 4;
     VectorBlock data{bytes, 4, 1, 32};
