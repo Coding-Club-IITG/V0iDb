@@ -1182,5 +1182,356 @@ TEST_F(RecoveryVacuumTest, CreateDurableCheckpointOrdersTruncationBoundaryBefore
     coord->set_fault_hook({});
 }
 
+TEST_F(RecoveryVacuumTest, ReplayFailureAfterFullSegmentLeavesManifestWalAndSegmentsUntouched) {
+    Config cfg = make_cfg(/*seal_threshold=*/2);
+    cfg.merge_factor = 4;
+    auto wal = std::make_shared<test::FakeWal>();
+    test::ManualExecutor fg(true);
+    test::ManualExecutor bg(false);
+    auto builder = std::make_shared<DiskSegmentBuilder>();
+
+    auto make_ropts = [&]() {
+        RecoveryOptions ropts;
+        ropts.index_dir = dir_;
+        ropts.config = cfg;
+        ropts.active_factory = [&](SegmentId id) -> StatusOr<std::shared_ptr<MutableSegment>> {
+            return std::shared_ptr<MutableSegment>(std::make_shared<DiskMutableSegment>(
+                id, cfg, dir_ / "segments" / ("seg_" + std::to_string(id))));
+        };
+        ropts.wal = wal;
+        ropts.foreground_pool = &fg;
+        ropts.background_pool = &bg;
+        ropts.segment_builder = builder;
+        return ropts;
+    };
+
+    // Establish initial persisted index with seg_1 = {1, 2} at LSN 2.
+    {
+        auto rec = recover_lsm_index(make_ropts()).value();
+        ASSERT_TRUE(rec.index->insert(vec_for(1), 1U, meta_for("v1")).ok());
+        ASSERT_TRUE(rec.index->insert(vec_for(2), 2U, meta_for("v2")).ok());
+        ASSERT_TRUE(rec.index->shutdown(true).ok());
+    }
+    const auto manifest_before = read_file_bytes(dir_ / "MANIFEST").value();
+    const Lsn trunc_before = wal->truncated_through();
+
+    // Append 2 valid inserts (enough to fill a segment during replay) plus 1 invalid insert.
+    for (VecId id : {VecId{3}, VecId{4}}) {
+        WalRecordView r;
+        r.operation = WalOperation::insert;
+        r.id = id;
+        const auto v = vec_for(id);
+        const auto m = meta_for("v" + std::to_string(id));
+        r.vector = v;
+        r.metadata = m;
+        ASSERT_TRUE(wal->append(r).ok());
+    }
+    {
+        WalRecordView bad;
+        bad.operation = WalOperation::insert;
+        bad.id = 5U;
+        const std::vector<std::uint8_t> wrong_dim(2U, 0x7F);
+        bad.vector = wrong_dim;
+        ASSERT_TRUE(wal->append(bad).ok());
+    }
+
+    const auto failed = recover_lsm_index(make_ropts());
+    ASSERT_FALSE(failed.ok());
+    EXPECT_EQ(failed.status().code(), StatusCode::corrupt_data);
+
+    // Durable manifest, WAL truncation boundary, original segments, and bg queue are unchanged.
+    EXPECT_EQ(read_file_bytes(dir_ / "MANIFEST").value(), manifest_before);
+    EXPECT_EQ(wal->truncated_through(), trunc_before);
+    EXPECT_TRUE(fs::exists(dir_ / "segments" / "seg_1" / "manifest.json"));
+    EXPECT_FALSE(fs::exists(dir_ / "segments" / "seg_2"));
+    EXPECT_TRUE(fs::is_empty(dir_ / "staging"));
+    EXPECT_EQ(bg.queued(), 0U);
+}
+
+TEST_F(RecoveryVacuumTest, ReplayAcrossMultipleSealsAndActiveTailSupportsSubsequentWrites) {
+    Config cfg = make_cfg(/*seal_threshold=*/2);
+    cfg.merge_factor = 4;
+    auto wal = std::make_shared<test::FakeWal>();
+    test::ManualExecutor fg(true);
+    test::ManualExecutor bg(true);
+    auto builder = std::make_shared<DiskSegmentBuilder>();
+
+    auto make_ropts = [&]() {
+        RecoveryOptions ropts;
+        ropts.index_dir = dir_;
+        ropts.config = cfg;
+        ropts.active_factory = [&](SegmentId id) -> StatusOr<std::shared_ptr<MutableSegment>> {
+            return std::shared_ptr<MutableSegment>(std::make_shared<DiskMutableSegment>(
+                id, cfg, dir_ / "segments" / ("seg_" + std::to_string(id))));
+        };
+        ropts.wal = wal;
+        ropts.foreground_pool = &fg;
+        ropts.background_pool = &bg;
+        ropts.segment_builder = builder;
+        return ropts;
+    };
+
+    // Append 5 inserts (2 full seals + 1 active tail) and 2 removes directly to WAL.
+    auto append_ins = [&](VecId id) {
+        WalRecordView r;
+        r.operation = WalOperation::insert;
+        r.id = id;
+        const auto v = vec_for(id);
+        const auto m = meta_for("v" + std::to_string(id));
+        r.vector = v;
+        r.metadata = m;
+        ASSERT_TRUE(wal->append(r).ok());
+    };
+    auto append_rem = [&](VecId id) {
+        WalRecordView r;
+        r.operation = WalOperation::remove;
+        r.id = id;
+        ASSERT_TRUE(wal->append(r).ok());
+    };
+    for (VecId id = 1; id <= 5; ++id) {
+        append_ins(id);
+    }
+    append_rem(2U);
+    append_rem(5U);
+
+    // Recover using a borrowed-buffer WalReplay wrapper to confirm views are copied before next().
+    class ScratchBufferWal final : public Wal {
+      public:
+        explicit ScratchBufferWal(std::shared_ptr<Wal> inner) : inner_(std::move(inner)) {}
+        StatusOr<Lsn> append(const WalRecordView& r) override { return inner_->append(r); }
+        Status flush(Lsn through) override { return inner_->flush(through); }
+        Status truncate(Lsn through) override { return inner_->truncate(through); }
+        StatusOr<std::unique_ptr<WalReplay>> replay(Lsn after) const override {
+            auto raw_or = inner_->replay(after);
+            if (!raw_or.ok()) {
+                return raw_or.status();
+            }
+            return std::unique_ptr<WalReplay>(new BorrowedReplay(std::move(raw_or).value()));
+        }
+
+      private:
+        class BorrowedReplay final : public WalReplay {
+          public:
+            explicit BorrowedReplay(std::unique_ptr<WalReplay> inner) : inner_(std::move(inner)) {}
+            StatusOr<std::optional<WalRecordView>> next() override {
+                std::fill(vec_buf_.begin(), vec_buf_.end(), std::uint8_t{0xAA});
+                std::fill(meta_buf_.begin(), meta_buf_.end(), std::byte{0xBB});
+                auto n_or = inner_->next();
+                if (!n_or.ok() || !n_or.value().has_value()) {
+                    return n_or;
+                }
+                const WalRecordView& src = *n_or.value();
+                vec_buf_.assign(src.vector.begin(), src.vector.end());
+                meta_buf_.assign(src.metadata.begin(), src.metadata.end());
+                return std::optional<WalRecordView>{
+                    WalRecordView{src.sequence, src.operation, src.id, vec_buf_, meta_buf_}};
+            }
+
+          private:
+            std::unique_ptr<WalReplay> inner_;
+            std::vector<std::uint8_t> vec_buf_;
+            std::vector<std::byte> meta_buf_;
+        };
+
+        std::shared_ptr<Wal> inner_;
+    };
+
+    auto borrowed_wal = std::make_shared<ScratchBufferWal>(wal);
+    RecoveryOptions ropts = make_ropts();
+    ropts.wal = borrowed_wal;
+    auto rec_or = recover_lsm_index(std::move(ropts));
+    ASSERT_TRUE(rec_or.ok()) << rec_or.status().message();
+    auto& rec = rec_or.value();
+    EXPECT_EQ(rec.replayed_wal_records, 7U);
+    EXPECT_EQ(rec.index->durable_wal_lsn(), 4U);
+    EXPECT_EQ(wal->truncated_through(), 4U);
+    EXPECT_EQ(rec.index->metadata_copy(1U).value(), meta_for("v1"));
+    EXPECT_EQ(rec.index->metadata_copy(2U).status().code(), StatusCode::not_found);
+    EXPECT_EQ(rec.index->metadata_copy(3U).value(), meta_for("v3"));
+    EXPECT_EQ(rec.index->metadata_copy(4U).value(), meta_for("v4"));
+    EXPECT_EQ(rec.index->metadata_copy(5U).status().code(), StatusCode::not_found);
+
+    // Subsequent normal insert fills active tail (ID 5 + ID 6 -> seals seg_3 at LSN 8).
+    ASSERT_TRUE(rec.index->insert(vec_for(6), 6U, meta_for("v6")).ok());
+    EXPECT_EQ(rec.index->durable_wal_lsn(), 8U);
+    ASSERT_TRUE(rec.index->shutdown(true).ok());
+
+    auto rec2 = recover_lsm_index(make_ropts()).value();
+    EXPECT_EQ(rec2.index->metadata_copy(1U).value(), meta_for("v1"));
+    EXPECT_EQ(rec2.index->metadata_copy(2U).status().code(), StatusCode::not_found);
+    EXPECT_EQ(rec2.index->metadata_copy(3U).value(), meta_for("v3"));
+    EXPECT_EQ(rec2.index->metadata_copy(4U).value(), meta_for("v4"));
+    EXPECT_EQ(rec2.index->metadata_copy(5U).status().code(), StatusCode::not_found);
+    EXPECT_EQ(rec2.index->metadata_copy(6U).value(), meta_for("v6"));
+    ASSERT_TRUE(rec2.index->shutdown(true).ok());
+}
+
+TEST_F(RecoveryVacuumTest, ReplayPersistenceFailureAfterStagedSealDoesNotPartiallyPublish) {
+    Config cfg = make_cfg(/*seal_threshold=*/2);
+    cfg.merge_factor = 4;
+    auto wal = std::make_shared<test::FakeWal>();
+    test::ManualExecutor fg(true);
+    test::ManualExecutor bg(true);
+    auto builder = std::make_shared<DiskSegmentBuilder>();
+
+    auto active_factory = [&](SegmentId id) -> StatusOr<std::shared_ptr<MutableSegment>> {
+        return std::shared_ptr<MutableSegment>(
+            std::make_shared<test::FakeMutableSegment>(id, cfg.dimension));
+    };
+    auto make_persister = [&](int fail_on_call) -> SealSegmentPersister {
+        auto calls = std::make_shared<int>(0);
+        return [&, fail_on_call,
+                calls](const Segment& sealed, SegmentId id, const fs::path& staging_dir,
+                       const Config& c) -> StatusOr<std::shared_ptr<const Segment>> {
+            ++(*calls);
+            if (*calls == fail_on_call) {
+                return Status{StatusCode::io_error, "injected staged seal persistence failure"};
+            }
+            auto read_or = sealed.read();
+            if (!read_or.ok()) {
+                return read_or.status();
+            }
+            return build_on_disk_segment(read_or.value()->vectors(), read_or.value()->metadata(),
+                                         SegmentBuildOptions{c, id, 0U, staging_dir});
+        };
+    };
+
+    // Establish initial index with seg_1 = {1, 2}.
+    {
+        RecoveryOptions init_opts;
+        init_opts.index_dir = dir_;
+        init_opts.config = cfg;
+        init_opts.active_factory = active_factory;
+        init_opts.wal = wal;
+        init_opts.foreground_pool = &fg;
+        init_opts.background_pool = &bg;
+        init_opts.segment_builder = builder;
+        init_opts.seal_segment_persister = make_persister(-1);
+        auto rec = recover_lsm_index(std::move(init_opts)).value();
+        ASSERT_TRUE(rec.index->insert(vec_for(1), 1U, meta_for("v1")).ok());
+        ASSERT_TRUE(rec.index->insert(vec_for(2), 2U, meta_for("v2")).ok());
+        ASSERT_TRUE(rec.index->shutdown(true).ok());
+    }
+    const auto manifest_before = read_file_bytes(dir_ / "MANIFEST").value();
+    const Lsn trunc_before = wal->truncated_through();
+
+    // Append 4 records (2 staged seals: #1 succeeds in staging, #2 fails!).
+    for (VecId id = 3; id <= 6; ++id) {
+        WalRecordView r;
+        r.operation = WalOperation::insert;
+        r.id = id;
+        const auto v = vec_for(id);
+        r.vector = v;
+        ASSERT_TRUE(wal->append(r).ok());
+    }
+
+    RecoveryOptions fail_opts;
+    fail_opts.index_dir = dir_;
+    fail_opts.config = cfg;
+    fail_opts.active_factory = active_factory;
+    fail_opts.wal = wal;
+    fail_opts.foreground_pool = &fg;
+    fail_opts.background_pool = &bg;
+    fail_opts.segment_builder = builder;
+    fail_opts.seal_segment_persister = make_persister(2);
+    const auto res = recover_lsm_index(std::move(fail_opts));
+    ASSERT_FALSE(res.ok());
+    EXPECT_EQ(res.status().code(), StatusCode::io_error);
+    EXPECT_EQ(read_file_bytes(dir_ / "MANIFEST").value(), manifest_before);
+    EXPECT_EQ(wal->truncated_through(), trunc_before);
+    EXPECT_TRUE(fs::exists(dir_ / "segments" / "seg_1" / "manifest.json"));
+    EXPECT_FALSE(fs::exists(dir_ / "segments" / "seg_2"));
+    EXPECT_TRUE(fs::is_empty(dir_ / "staging"));
+}
+
+TEST_F(RecoveryVacuumTest, HistoricalCheckpointRestoreAvoidsSegmentIdCollisionAndProtectsCkpts) {
+    Config cfg = make_cfg(/*seal_threshold=*/2);
+    cfg.merge_factor = 4;
+    auto wal = std::make_shared<test::FakeWal>();
+    test::ManualExecutor fg(true);
+    test::ManualExecutor bg(true);
+    auto builder = std::make_shared<DiskSegmentBuilder>();
+
+    auto make_ropts = [&]() {
+        RecoveryOptions ropts;
+        ropts.index_dir = dir_;
+        ropts.config = cfg;
+        ropts.active_factory = [&](SegmentId id) -> StatusOr<std::shared_ptr<MutableSegment>> {
+            return std::shared_ptr<MutableSegment>(std::make_shared<DiskMutableSegment>(
+                id, cfg, dir_ / "segments" / ("seg_" + std::to_string(id))));
+        };
+        ropts.wal = wal;
+        ropts.foreground_pool = &fg;
+        ropts.background_pool = &bg;
+        ropts.segment_builder = builder;
+        return ropts;
+    };
+
+    // Phase 1: seg_1={1,2}, checkpoint ckpt1 (LSN 2).
+    // Seal seg_2={3,4} while failing 2nd before_replace (mark_wal_truncated(4)) so WAL 3 & 4
+    // remain intact while seg_2 exists on disk.
+    CheckpointEntry ckpt1;
+    {
+        auto rec = recover_lsm_index(make_ropts()).value();
+        ASSERT_TRUE(rec.index->insert(vec_for(1), 1U, meta_for("v1")).ok());
+        ASSERT_TRUE(rec.index->insert(vec_for(2), 2U, meta_for("v2")).ok());
+        ckpt1 = create_durable_checkpoint(*rec.coordinator, *wal, *rec.index, false).value();
+
+        int before_calls = 0;
+        rec.coordinator->set_fault_hook([&](std::string_view stage) -> Status {
+            if (stage == "before_replace" && ++before_calls == 2) {
+                return {StatusCode::io_error, "hold wal_truncated_through at 2"};
+            }
+            return {};
+        });
+        ASSERT_TRUE(rec.index->insert(vec_for(3), 3U, meta_for("v3")).ok());
+        EXPECT_FALSE(rec.index->insert(vec_for(4), 4U, meta_for("v4")).ok());
+        rec.coordinator->set_fault_hook({});
+        ASSERT_TRUE(rec.index->shutdown(true).ok());
+    }
+    ASSERT_TRUE(fs::exists(dir_ / "segments" / "seg_2" / "manifest.json"));
+
+    // Create a second checkpoint referencing seg_2 via a reopened coordinator, proving seg_2 stays
+    // protected even after restoring ckpt1.
+    {
+        auto latest = recover_lsm_index(make_ropts()).value();
+        auto ckpt2 = create_durable_checkpoint(*latest.coordinator, *wal, *latest.index, false);
+        ASSERT_TRUE(ckpt2.ok()) << ckpt2.status().message();
+        ASSERT_TRUE(latest.index->shutdown(true).ok());
+    }
+
+    // Restore ckpt1 while seg_2 exists and is protected by ckpt2.
+    RecoveryOptions hist_opts = make_ropts();
+    hist_opts.restore_checkpoint_id = ckpt1.checkpoint_id;
+    auto restored_or = recover_lsm_index(std::move(hist_opts));
+    ASSERT_TRUE(restored_or.ok()) << restored_or.status().message();
+    auto& restored = restored_or.value();
+
+    // New sealed segment must use a high-water id >= 3 (no collision with seg_2).
+    bool saw_high_water_seg = false;
+    for (const auto& s : restored.loaded_manifest.segments) {
+        if (s.id >= 3U) {
+            saw_high_water_seg = true;
+        }
+    }
+    EXPECT_TRUE(saw_high_water_seg);
+    EXPECT_TRUE(fs::exists(dir_ / "segments" / "seg_2" / "manifest.json"));
+    for (VecId id = 1; id <= 4; ++id) {
+        EXPECT_EQ(restored.index->metadata_copy(id).value(), meta_for("v" + std::to_string(id)));
+    }
+    ASSERT_TRUE(restored.index->shutdown(true).ok());
+
+    // Duplicate ID in WAL during replay rejects cleanly without altering MANIFEST.
+    const auto manifest_before_dup = read_file_bytes(dir_ / "MANIFEST").value();
+    WalRecordView dup;
+    dup.operation = WalOperation::insert;
+    dup.id = 1U;
+    const auto dv = vec_for(1);
+    dup.vector = dv;
+    ASSERT_TRUE(wal->append(dup).ok());
+    EXPECT_EQ(recover_lsm_index(make_ropts()).status().code(), StatusCode::already_exists);
+    EXPECT_EQ(read_file_bytes(dir_ / "MANIFEST").value(), manifest_before_dup);
+}
+
 } // namespace
 } // namespace vdb::lsm

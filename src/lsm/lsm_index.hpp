@@ -130,6 +130,11 @@ struct CoreLsmRestoreState {
     std::vector<VecId> tombstone_ids;
     std::vector<CoreLsmRestoredSegment> sealed_segments;
     std::vector<CoreLsmRestoredReclaimWatermark> reclaimed_watermarks;
+    // Optional replayed active segment adopted as-is instead of allocating an empty one.
+    std::shared_ptr<MutableSegment> active_segment;
+    SegmentId active_id = 0;
+    std::vector<VecId> active_physical_ids;
+    Lsn last_wal_lsn = 0;
 };
 
 struct SealedSegmentSummary {

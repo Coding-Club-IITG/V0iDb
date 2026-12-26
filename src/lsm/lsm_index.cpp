@@ -312,8 +312,6 @@ StatusOr<std::unique_ptr<CoreLsmIndex>> CoreLsmIndex::restore(CoreLsmDependencie
     }
 
     state->next_segment_id = std::max(recovered.next_segment_id, max_restored_id + 1U);
-    state->last_wal_lsn = recovered.wal_checkpoint_lsn;
-    state->last_flushed_lsn = std::max(recovered.wal_flushed_lsn, recovered.wal_checkpoint_lsn);
     state->durable_wal_lsn = recovered.wal_checkpoint_lsn;
     for (const auto& wm : recovered.reclaimed_watermarks) {
         if (wm.wal_lsn > state->durable_wal_lsn) {
@@ -322,17 +320,43 @@ StatusOr<std::unique_ptr<CoreLsmIndex>> CoreLsmIndex::restore(CoreLsmDependencie
         }
     }
 
-    const SegmentId fresh_active_id = state->next_segment_id++;
-    auto active_or = state->active_factory(fresh_active_id);
-    if (!active_or.ok()) {
-        return active_or.status();
+    if (recovered.active_segment) {
+        if (recovered.active_id == 0U || recovered.active_segment->id() != recovered.active_id ||
+            state->sealed_segments.contains(recovered.active_id)) {
+            return Status{StatusCode::invalid_argument,
+                          "restored active segment id invalid or collides with sealed segment"};
+        }
+        std::uint64_t active_live = 0;
+        for (const VecId ext_id : recovered.active_physical_ids) {
+            if (!state->id_owner.emplace(ext_id, recovered.active_id).second) {
+                return Status{StatusCode::corrupt_data,
+                              "duplicate physical vector id in restored active segment"};
+            }
+            if (!state->current_tombstones->contains(ext_id)) {
+                ++active_live;
+            }
+        }
+        state->next_segment_id = std::max(state->next_segment_id, recovered.active_id + 1U);
+        state->active_segment = std::move(recovered.active_segment);
+        state->active_id = recovered.active_id;
+        state->active_physical_ids = std::move(recovered.active_physical_ids);
+        state->active_live_vectors = active_live;
+    } else {
+        const SegmentId fresh_active_id = state->next_segment_id++;
+        auto active_or = state->active_factory(fresh_active_id);
+        if (!active_or.ok()) {
+            return active_or.status();
+        }
+        if (!active_or.value() || active_or.value()->id() != fresh_active_id) {
+            return Status{StatusCode::internal,
+                          "active_factory returned null or unexpected segment id"};
+        }
+        state->active_segment = std::move(active_or).value();
+        state->active_id = fresh_active_id;
     }
-    if (!active_or.value() || active_or.value()->id() != fresh_active_id) {
-        return Status{StatusCode::internal,
-                      "active_factory returned null or unexpected segment id"};
-    }
-    state->active_segment = std::move(active_or).value();
-    state->active_id = fresh_active_id;
+
+    state->last_wal_lsn = std::max(recovered.wal_checkpoint_lsn, recovered.last_wal_lsn);
+    state->last_flushed_lsn = std::max(recovered.wal_flushed_lsn, state->last_wal_lsn);
 
     return std::unique_ptr<CoreLsmIndex>(new CoreLsmIndex(std::move(state)));
 }
