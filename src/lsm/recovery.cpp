@@ -365,10 +365,11 @@ StatusOr<RecoveredIndex> recover_lsm_index(RecoveryOptions options) {
         if (!next_or.ok()) {
             return next_or.status();
         }
-        if (!next_or.value().has_value()) {
+        const auto& record = next_or.value();
+        if (!record.has_value()) {
             break;
         }
-        if (auto st = index->replay_record(*next_or.value()); !st.ok()) {
+        if (auto st = index->replay_record(*record); !st.ok()) {
             return st;
         }
         ++replayed;

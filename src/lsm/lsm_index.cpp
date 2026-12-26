@@ -1109,7 +1109,7 @@ StatusOr<bool> CoreLsmIndex::submit_reserved_job(const std::shared_ptr<CoreState
     // reference cycle with CoreState (preventing leaks if shutdown(true) is omitted).
     const std::weak_ptr<CoreState> weak_state = state;
     // Submit WITHOUT holding state->mu so inline executors cannot deadlock.
-    auto fut_or = state->background_pool->submit([weak_state, spec]() -> Status {
+    auto fut_or = state->background_pool->submit([weak_state, spec = std::move(spec)]() -> Status {
         std::shared_ptr<CoreState> task_state = weak_state.lock();
         if (!task_state) {
             return {StatusCode::unavailable, "index destroyed"};
@@ -1146,7 +1146,7 @@ StatusOr<bool> CoreLsmIndex::submit_reserved_job(const std::shared_ptr<CoreState
     if (!fut_or.ok()) {
         cleanup.committed = true;
         std::lock_guard<std::mutex> lock(state->mu);
-        (void)state->cascade.abort_job(spec.job_id);
+        (void)state->cascade.abort_job(cleanup.job_id);
         state->last_merge_status = fut_or.status();
         --state->active_submissions;
         state->cv.notify_all();

@@ -43,8 +43,12 @@ class CompositeVectorStore final : public VectorStore {
   public:
     static constexpr std::size_t kDefaultMaxScratchBytes = 32ULL * 1024ULL * 1024ULL;
 
-    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
-    CompositeVectorStore(std::uint32_t dimension, std::uint32_t stride,
+    struct Layout {
+        std::uint32_t dimension;
+        std::uint32_t stride;
+    };
+
+    CompositeVectorStore(Layout layout,
                          std::shared_ptr<const std::vector<std::unique_ptr<SegmentRead>>> guards,
                          std::shared_ptr<const std::vector<SurvivingRowRef>> rows,
                          std::size_t max_scratch_bytes = kDefaultMaxScratchBytes);

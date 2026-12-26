@@ -60,12 +60,10 @@ class PlatformFileAccess final : public vdb::segment_io::FileAccess {
 
 } // namespace
 
-// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 CompositeVectorStore::CompositeVectorStore(
-    std::uint32_t dimension, std::uint32_t stride,
-    std::shared_ptr<const std::vector<std::unique_ptr<SegmentRead>>> guards,
+    Layout layout, std::shared_ptr<const std::vector<std::unique_ptr<SegmentRead>>> guards,
     std::shared_ptr<const std::vector<SurvivingRowRef>> rows, std::size_t max_scratch_bytes)
-    : dimension_(dimension), stride_(stride), max_scratch_bytes_(max_scratch_bytes),
+    : dimension_(layout.dimension), stride_(layout.stride), max_scratch_bytes_(max_scratch_bytes),
       guards_(std::move(guards)), rows_(std::move(rows)) {}
 
 std::uint64_t CompositeVectorStore::size() const noexcept {
@@ -312,8 +310,9 @@ StatusOr<CompositeMergeView> CompositeMergeView::create(std::span<const MergeInp
         CompositeMergeView view;
         view.surviving_count = total_surviving;
         view.reclaimed_ids = std::move(reclaimed);
-        view.vectors = std::make_unique<CompositeVectorStore>(expected_dimension, expected_stride,
-                                                              guards, surviving_rows);
+        view.vectors = std::make_unique<CompositeVectorStore>(
+            CompositeVectorStore::Layout{expected_dimension, expected_stride}, guards,
+            surviving_rows);
         view.metadata = std::make_unique<CompositeMetadataStore>(meta_mode, std::move(guards),
                                                                  std::move(surviving_rows));
         return view;

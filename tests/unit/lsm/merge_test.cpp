@@ -158,12 +158,16 @@ class MergeTest : public testing::Test {
         return out;
     }
 
-    static test::StoredRow make_row(VecId id, std::uint32_t dim, std::uint8_t val,
-                                    const std::string& meta = "") {
+    struct RowFill {
+        std::uint32_t dim;
+        std::uint8_t val;
+    };
+
+    static test::StoredRow make_row(VecId id, RowFill fill, const std::string& meta = "") {
         test::StoredRow r;
         r.id = id;
-        r.vec.assign(test::compute_padded_stride(dim), 0U);
-        std::fill_n(r.vec.begin(), dim, val);
+        r.vec.assign(test::compute_padded_stride(fill.dim), 0U);
+        std::fill_n(r.vec.begin(), fill.dim, fill.val);
         r.meta = bytes_of(meta);
         return r;
     }
@@ -176,15 +180,15 @@ TEST_F(MergeTest, CompositeAdaptersZeroCopyContiguousAndAlignedGapBlocks) {
     constexpr std::uint32_t stride = 32;
     auto seg1 = std::make_shared<test::FakeImmutableSegment>(1U, dim, stride,
                                                              std::vector<test::StoredRow>{
-                                                                 make_row(10, dim, 1, "m10"),
-                                                                 make_row(11, dim, 2, ""),
-                                                                 make_row(12, dim, 3, "m12"),
-                                                                 make_row(13, dim, 4, ""),
+                                                                 make_row(10, {dim, 1}, "m10"),
+                                                                 make_row(11, {dim, 2}, ""),
+                                                                 make_row(12, {dim, 3}, "m12"),
+                                                                 make_row(13, {dim, 4}, ""),
                                                              });
     auto seg2 = std::make_shared<test::FakeImmutableSegment>(2U, dim, stride,
                                                              std::vector<test::StoredRow>{
-                                                                 make_row(20, dim, 5, ""),
-                                                                 make_row(21, dim, 6, ""),
+                                                                 make_row(20, {dim, 5}, ""),
+                                                                 make_row(21, {dim, 6}, ""),
                                                              });
 
     TombstoneSet ts;
@@ -219,11 +223,12 @@ TEST_F(MergeTest, CompositeAdaptersZeroCopyContiguousAndAlignedGapBlocks) {
               0U);
     EXPECT_EQ(blk_cross.value().data[0], 1U);
     EXPECT_EQ(blk_cross.value().data[stride], 3U);
-    EXPECT_EQ(blk_cross.value().data[2U * stride], 4U);
-    EXPECT_EQ(blk_cross.value().data[3U * stride], 5U);
+    EXPECT_EQ(blk_cross.value().data[std::size_t{2} * stride], 4U);
+    EXPECT_EQ(blk_cross.value().data[std::size_t{3} * stride], 5U);
 
     // Concurrent reads across threads must remain TSan-clean.
     std::vector<std::thread> readers;
+    readers.reserve(4U);
     for (int t = 0; t < 4; ++t) {
         readers.emplace_back([&]() {
             for (int iter = 0; iter < 50; ++iter) {
@@ -266,8 +271,9 @@ TEST_F(MergeTest, OnDiskMergePromotesSegmentAndMatchesDirectStaticBuild) {
         return tracked;
     };
 
-    auto seg1 = write_input_seg(1U, {make_row(100, 8, 11, "alpha"), make_row(101, 8, 22, "beta")});
-    auto seg2 = write_input_seg(2U, {make_row(102, 8, 33, ""), make_row(103, 8, 44, "delta")});
+    auto seg1 =
+        write_input_seg(1U, {make_row(100, {8, 11}, "alpha"), make_row(101, {8, 22}, "beta")});
+    auto seg2 = write_input_seg(2U, {make_row(102, {8, 33}, ""), make_row(103, {8, 44}, "delta")});
 
     TombstoneSet ts;
     ASSERT_TRUE(ts.add(101U).ok());
@@ -298,9 +304,9 @@ TEST_F(MergeTest, OnDiskMergePromotesSegmentAndMatchesDirectStaticBuild) {
 
     // Direct static build over the exact surviving union for merge equivalence check.
     auto direct_rows = std::make_shared<std::vector<test::StoredRow>>(std::vector<test::StoredRow>{
-        make_row(100, 8, 11, "alpha"),
-        make_row(102, 8, 33, ""),
-        make_row(103, 8, 44, "delta"),
+        make_row(100, {8, 11}, "alpha"),
+        make_row(102, {8, 33}, ""),
+        make_row(103, {8, 44}, "delta"),
     });
     test::FakeVectorStore direct_vs(cfg.dimension, 32U, direct_rows);
     test::FakeMetadataStore direct_ms(direct_rows);
@@ -348,7 +354,7 @@ TEST_F(MergeTest, BuilderFailureCleansStagingWithoutMutatingManifest) {
     test::ManualExecutor bg(true);
 
     auto seg1 = std::make_shared<test::FakeImmutableSegment>(
-        1U, 8U, 32U, std::vector<test::StoredRow>{make_row(1, 8, 9, "x")});
+        1U, 8U, 32U, std::vector<test::StoredRow>{make_row(1, {8, 9}, "x")});
     ASSERT_TRUE(coord->commit_seal(SealCommit{1U, seg1, 1U, 1U, nullptr}, "segments/seg_1").ok());
 
     PersistentMergeBackendOptions backend_opts;
@@ -392,7 +398,7 @@ TEST_F(MergeTest, ProductionBackendRejectsVirtualBuilderAndPreservesReplacementO
     auto vbackend = PersistentMergeBackend::create(std::move(vopts)).value();
 
     auto seg_in = std::make_shared<test::FakeImmutableSegment>(
-        1U, 8U, 32U, std::vector<test::StoredRow>{make_row(1, 8, 5, "a")});
+        1U, 8U, 32U, std::vector<test::StoredRow>{make_row(1, {8, 5}, "a")});
     MergeTaskSpec vspec;
     vspec.job_id = 1;
     vspec.output_id = 2;
@@ -410,7 +416,7 @@ TEST_F(MergeTest, ProductionBackendRejectsVirtualBuilderAndPreservesReplacementO
     const fs::path seg1_dir = coord->segment_path(1U);
     fs::create_directories(seg1_dir);
     auto rows1 = std::make_shared<std::vector<test::StoredRow>>(
-        std::vector<test::StoredRow>{make_row(10, 8, 7, "ok")});
+        std::vector<test::StoredRow>{make_row(10, {8, 7}, "ok")});
     test::FakeVectorStore vs1(8U, 32U, rows1);
     test::FakeMetadataStore ms1(rows1);
     auto built1 =
@@ -451,8 +457,8 @@ TEST_F(MergeTest, CompositeVectorStoreReusesAndBoundsNonContiguousScratchMemory)
     std::vector<test::StoredRow> rows1;
     std::vector<test::StoredRow> rows2;
     for (VecId id = 1; id <= 20; ++id) {
-        rows1.push_back(make_row(id, dim, static_cast<std::uint8_t>(id)));
-        rows2.push_back(make_row(100U + id, dim, static_cast<std::uint8_t>(id)));
+        rows1.push_back(make_row(id, {dim, static_cast<std::uint8_t>(id)}));
+        rows2.push_back(make_row(100U + id, {dim, static_cast<std::uint8_t>(id)}));
     }
     auto guards = std::make_shared<std::vector<std::unique_ptr<SegmentRead>>>();
     auto seg1 = std::make_shared<test::FakeImmutableSegment>(1U, dim, stride, std::move(rows1));
@@ -468,7 +474,7 @@ TEST_F(MergeTest, CompositeVectorStoreReusesAndBoundsNonContiguousScratchMemory)
     }
 
     constexpr std::size_t kScratchBudget = 512U;
-    CompositeVectorStore store(dim, stride, guards, refs, kScratchBudget);
+    CompositeVectorStore store({dim, stride}, guards, refs, kScratchBudget);
 
     // Repeated lookups of the exact same (first, count) must hit cache (1 block allocated).
     for (int i = 0; i < 20; ++i) {
