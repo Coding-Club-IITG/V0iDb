@@ -36,6 +36,7 @@ struct SurvivingRowRef {
 // Zero-copy VectorStore view over pinned SegmentRead guards for surviving rows.
 class CompositeVectorStore final : public VectorStore {
   public:
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
     CompositeVectorStore(std::uint32_t dimension, std::uint32_t stride,
                          std::shared_ptr<const std::vector<std::unique_ptr<SegmentRead>>> guards,
                          std::shared_ptr<const std::vector<SurvivingRowRef>> rows);

@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -259,7 +260,8 @@ TEST_F(MergeTest, OnDiskMergePromotesSegmentAndMatchesDirectStaticBuild) {
         BuildCounters c;
         const fs::path seg_dir = coord->segment_path(id);
         fs::create_directories(seg_dir);
-        auto seg = builder->build(vs, ms, SegmentBuildOptions{cfg, id, 0U, seg_dir}, exec, c).value();
+        auto seg =
+            builder->build(vs, ms, SegmentBuildOptions{cfg, id, 0U, seg_dir}, exec, c).value();
         auto tracked = coord->track_segment_lifetime(std::move(seg), seg_dir);
         SealCommit sc{id, tracked, id * 10U, shared_rows->size(), nullptr};
         EXPECT_TRUE(coord->commit_seal(sc, coord->segment_relative_dir(id)).ok());

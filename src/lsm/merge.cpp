@@ -28,6 +28,7 @@ void accumulate_counters(Counters& dst, const Counters& src) noexcept {
     dst.retained_candidates_exhausted += src.retained_candidates_exhausted;
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 Status validate_segment_dir_cleanly_moved(const std::filesystem::path& staging_dir,
                                           const std::filesystem::path& final_dir) {
     std::error_code ec;
@@ -60,6 +61,7 @@ class PlatformFileAccess final : public vdb::segment_io::FileAccess {
 
 } // namespace
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 CompositeVectorStore::CompositeVectorStore(
     std::uint32_t dimension, std::uint32_t stride,
     std::shared_ptr<const std::vector<std::unique_ptr<SegmentRead>>> guards,

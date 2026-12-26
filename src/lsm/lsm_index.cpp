@@ -739,6 +739,7 @@ Status CoreLsmIndex::remove(VecId id) {
     return apply_remove_to_state(id, lsn);
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 Status CoreLsmIndex::apply_remove_to_state(VecId id, Lsn wal_lsn) {
     state_->last_wal_lsn = std::max(state_->last_wal_lsn, wal_lsn);
     if (state_->current_tombstones->contains(id)) {

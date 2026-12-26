@@ -247,9 +247,9 @@ StatusOr<RecoveredIndex> recover_lsm_index(RecoveryOptions options) {
             return Status{StatusCode::corrupt_data,
                           "opened segment id mismatch against global manifest"};
         }
-        opened = coordinator->track_segment_lifetime(std::move(opened),
-                                                     options.segment_opener ? std::filesystem::path{}
-                                                                            : seg_dir);
+        const std::filesystem::path tracked_path =
+            options.segment_opener ? std::filesystem::path{} : seg_dir;
+        opened = coordinator->track_segment_lifetime(std::move(opened), tracked_path);
 
         auto phys_or = read_segment_physical_ids(*opened);
         if (!phys_or.ok()) {
@@ -281,7 +281,8 @@ StatusOr<RecoveredIndex> recover_lsm_index(RecoveryOptions options) {
                 return st;
             }
         }
-        return coordinator->commit_seal(commit, coordinator->segment_relative_dir(commit.segment_id));
+        return coordinator->commit_seal(commit,
+                                        coordinator->segment_relative_dir(commit.segment_id));
     };
 
     auto index_or = CoreLsmIndex::restore(std::move(deps), std::move(restore_state));

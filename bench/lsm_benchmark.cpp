@@ -3,6 +3,7 @@
 #include "manifest.hpp"
 #include "merge.hpp"
 #include "support/lsm_test_doubles.hpp"
+#include "tombstones.hpp"
 
 #include "vdb/lsm.hpp"
 

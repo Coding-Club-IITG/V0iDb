@@ -169,6 +169,7 @@ class CoreLsmIndex final : public LsmIndex {
     Status insert_validated_one(VectorView vector, VecId id, Blob metadata);
     Status apply_insert_to_active(VectorView vector, VecId id, Blob metadata, Lsn wal_lsn,
                                   bool from_replay);
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
     Status apply_remove_to_state(VecId id, Lsn wal_lsn);
     Status seal_active_segment();
     Status wait_or_reject_backpressure();

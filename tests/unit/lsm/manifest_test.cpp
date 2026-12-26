@@ -107,7 +107,8 @@ TEST_F(ManifestTest, RejectsCorruptTruncatedTrailingAndUnsafePaths) {
     auto raw = encode_global_manifest(m).value();
 
     // Truncated.
-    EXPECT_EQ(decode_global_manifest(Blob(raw).first(10)).status().code(), StatusCode::corrupt_data);
+    EXPECT_EQ(decode_global_manifest(Blob(raw).first(10)).status().code(),
+              StatusCode::corrupt_data);
     EXPECT_EQ(decode_global_manifest(Blob(raw).first(raw.size() - 1)).status().code(),
               StatusCode::corrupt_data);
 

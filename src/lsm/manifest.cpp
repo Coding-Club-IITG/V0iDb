@@ -382,7 +382,8 @@ StatusOr<std::vector<std::byte>> encode_global_manifest(const GlobalManifest& ma
             !st.ok()) {
             return st;
         }
-        if (auto st = w.push_u32(static_cast<std::uint32_t>(manifest.checkpoints.size())); !st.ok()) {
+        if (auto st = w.push_u32(static_cast<std::uint32_t>(manifest.checkpoints.size()));
+            !st.ok()) {
             return st;
         }
         if (auto st = w.push_u32(static_cast<std::uint32_t>(manifest.pending_obsolete_dirs.size()));
@@ -933,8 +934,9 @@ Status PersistenceCoordinator::commit_seal(const SealCommit& commit, std::string
     }()
                                          : commit.live_vectors;
 
-    auto existing = std::find_if(next.segments.begin(), next.segments.end(),
-                                 [&](const GlobalSegmentEntry& e) { return e.id == commit.segment_id; });
+    auto existing =
+        std::find_if(next.segments.begin(), next.segments.end(),
+                     [&](const GlobalSegmentEntry& e) { return e.id == commit.segment_id; });
     if (existing != next.segments.end()) {
         return {StatusCode::already_exists, "segment already present in manifest"};
     }
@@ -1034,7 +1036,8 @@ Status PersistenceCoordinator::commit_merge(const MergePublishRequest& request) 
 
     if (candidate_tombstones) {
         durable_tombstones_ = std::move(candidate_tombstones);
-        recent_retirements_.push_back(MergeRetirementRecord{next.generation, request.reclaimed_ids});
+        recent_retirements_.push_back(
+            MergeRetirementRecord{next.generation, request.reclaimed_ids});
         while (recent_retirements_.size() > kMaxRecentRetirements) {
             recent_retirements_.pop_front();
         }
@@ -1063,8 +1066,8 @@ StatusOr<CheckpointEntry> PersistenceCoordinator::create_checkpoint(Lsn wal_lsn)
     prune_deleted_obsolete_dirs_locked(next);
 
     const std::uint64_t ckpt_id = next_checkpoint_id_++;
-    const std::string rel =
-        "checkpoints/ckpt_" + std::to_string(ckpt_id) + "_" + std::to_string(next.generation) + ".vdbm";
+    const std::string rel = "checkpoints/ckpt_" + std::to_string(ckpt_id) + "_" +
+                            std::to_string(next.generation) + ".vdbm";
     CheckpointEntry entry{
         .checkpoint_id = ckpt_id,
         .manifest_generation = next.generation,

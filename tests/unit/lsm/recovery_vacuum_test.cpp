@@ -82,7 +82,8 @@ TEST_F(RecoveryVacuumTest, RecoversSegmentsReplaysWalWithoutReloggingAndCleansOr
         return std::shared_ptr<MutableSegment>(
             std::make_shared<test::FakeMutableSegment>(id, cfg.dimension));
     };
-    auto seg_opener = [&](const fs::path&, SegmentId id) -> StatusOr<std::shared_ptr<const Segment>> {
+    auto seg_opener = [&](const fs::path&,
+                          SegmentId id) -> StatusOr<std::shared_ptr<const Segment>> {
         const auto it = segment_registry.find(id);
         if (it == segment_registry.end()) {
             return Status{StatusCode::not_found, "missing segment in registry"};
@@ -111,7 +112,8 @@ TEST_F(RecoveryVacuumTest, RecoversSegmentsReplaysWalWithoutReloggingAndCleansOr
         auto& rec = rec_or.value();
         // Register merged replacement segments in registry when merge runs.
         for (VecId id = 1; id <= 5; ++id) {
-            ASSERT_TRUE(rec.index->insert(vec_for(id), id, meta_for("v" + std::to_string(id))).ok());
+            ASSERT_TRUE(
+                rec.index->insert(vec_for(id), id, meta_for("v" + std::to_string(id))).ok());
         }
         ASSERT_TRUE(rec.index->remove(2U).ok());
         ASSERT_TRUE(rec.index->remove(5U).ok());
@@ -138,7 +140,7 @@ TEST_F(RecoveryVacuumTest, RecoversSegmentsReplaysWalWithoutReloggingAndCleansOr
 
     const std::size_t wal_appends_before_recovery = wal->append_count();
 
-    // Phase 2: recover after crash -> must clean orphans and replay ID 5 + deletes without relogging!
+    // Phase 2: recover after crash -> clean orphans and replay ID 5 + deletes without relogging!
     RecoveryOptions ropts2;
     ropts2.index_dir = dir_;
     ropts2.config = cfg;
@@ -196,7 +198,8 @@ TEST_F(RecoveryVacuumTest, CheckpointRetentionAndRestoreFromCheckpointAndWalCorr
         return std::shared_ptr<MutableSegment>(
             std::make_shared<test::FakeMutableSegment>(id, cfg.dimension));
     };
-    auto seg_opener = [&](const fs::path&, SegmentId id) -> StatusOr<std::shared_ptr<const Segment>> {
+    auto seg_opener = [&](const fs::path&,
+                          SegmentId id) -> StatusOr<std::shared_ptr<const Segment>> {
         const auto it = segment_registry.find(id);
         if (it == segment_registry.end()) {
             return Status{StatusCode::not_found, "missing segment"};
@@ -310,7 +313,8 @@ TEST_F(RecoveryVacuumTest, VacuumSelectionConcurrencyExclusionAndInFlightDeletes
     ASSERT_TRUE(index->remove(5U).ok());
 
     const VacuumPolicy policy{.deletion_threshold = 0.5, .max_jobs_per_pass = 1};
-    auto cands = select_vacuum_candidates(*index, *index->snapshot().value().tombstones, policy).value();
+    const LsmSnapshot init_snap = index->snapshot().value();
+    auto cands = select_vacuum_candidates(*index, *init_snap.tombstones, policy).value();
     ASSERT_EQ(cands.size(), 1U);
     EXPECT_EQ(cands[0].segment_id, 1U);
 
