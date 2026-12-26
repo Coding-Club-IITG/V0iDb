@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <future>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -889,6 +890,121 @@ TEST(LsmIndexRegressionTest, SealFailuresPoisonAndBlockSubsequentWrites) {
         ASSERT_TRUE(snap_or.ok());
         EXPECT_EQ(collect_live_ids(snap_or.value()), (std::vector<VecId>{1, 2}));
     }
+}
+
+TEST(LsmIndexRegressionTest, AsyncReadyFutureFailureDrainsWithoutLossOrTightRetry) {
+    auto h = Harness::create(make_config({.dim = 4,
+                                          .seal_threshold = 1,
+                                          .durability = Durability::sync_on_write,
+                                          .backpressure = Backpressure::reject_inserts,
+                                          .merge_factor = 2,
+                                          .max_pending_merges = 2}));
+    ASSERT_TRUE(h.index->insert(make_vec(4, 1), 1).ok());
+    ASSERT_TRUE(h.index->insert(make_vec(4, 2), 2).ok()); // Queues L0->L1 merge on async pool.
+    ASSERT_EQ(h.executor->queued(), 1U);
+
+    // Fail before commit on the async worker; future sits ready in in_flight_futures.
+    h.backend->fail_next_before_commit();
+    ASSERT_TRUE(h.executor->run_next());
+    EXPECT_FALSE(h.index->is_poisoned());
+    EXPECT_EQ(h.index->pending_merge_count(), 0U);
+    EXPECT_EQ(h.index->last_merge_status().code(), StatusCode::io_error);
+
+    // An explicit schedule_merges() consumes the ready future (recording the error for
+    // shutdown(true)) and retries once cleanly without stranded reservations.
+    ASSERT_TRUE(h.index->schedule_merges().ok());
+    ASSERT_EQ(h.executor->run_all(), 1U);
+    ASSERT_EQ(h.index->cascade_entries().size(), 1U);
+    EXPECT_EQ(h.index->cascade_entries()[0].level, 1U);
+    EXPECT_TRUE(h.index->last_merge_status().ok());
+    // Unobserved async failure from the drained future is still surfaced by shutdown(true).
+    EXPECT_EQ(h.index->shutdown(true).code(), StatusCode::io_error);
+}
+
+TEST(LsmIndexRegressionTest, ThrowingMergeBackendPoisonsAndThrowingSubmitReleasesReservation) {
+    class ThrowingMergeBackend final : public MergeBackend {
+      public:
+        MergeTaskResult execute(const MergeTaskSpec& /*spec*/) override {
+            throw std::runtime_error("simulated backend crash");
+        }
+    };
+
+    for (const bool inline_mode : {false, true}) {
+        SCOPED_TRACE(inline_mode);
+        auto wal = std::make_shared<FakeWal>();
+        auto exec = std::make_shared<ManualExecutor>(inline_mode);
+        auto throwing_backend = std::make_shared<ThrowingMergeBackend>();
+        CoreLsmDependencies deps;
+        deps.config = make_config({.dim = 4, .seal_threshold = 1, .merge_factor = 2});
+        deps.active_factory = [](SegmentId id) -> StatusOr<std::shared_ptr<MutableSegment>> {
+            return std::shared_ptr<MutableSegment>(std::make_shared<FakeMutableSegment>(id, 4));
+        };
+        deps.wal = wal;
+        deps.background_pool = exec.get();
+        deps.merge_backend = throwing_backend;
+        auto idx = CoreLsmIndex::create(std::move(deps)).value();
+
+        ASSERT_TRUE(idx->insert(make_vec(4, 1), 1).ok());
+        ASSERT_TRUE(idx->insert(make_vec(4, 2), 2).ok());
+        if (!inline_mode) {
+            ASSERT_TRUE(exec->run_next());
+        }
+        EXPECT_TRUE(idx->is_poisoned());
+        EXPECT_EQ(idx->last_merge_status().code(), StatusCode::internal);
+        EXPECT_EQ(exec->queued(), 0U);
+        if (!inline_mode) {
+            EXPECT_EQ(idx->schedule_merges().code(), StatusCode::internal);
+            EXPECT_EQ(idx->shutdown(true).code(), StatusCode::internal);
+        } else {
+            EXPECT_TRUE(idx->schedule_merges().ok());
+            EXPECT_TRUE(idx->shutdown(true).ok());
+        }
+    }
+
+    class ThrowingOncePool final : public ThreadPool {
+      public:
+        explicit ThrowingOncePool(std::shared_ptr<ManualExecutor> inner)
+            : inner_(std::move(inner)) {}
+        Status parallel_for(std::size_t count, std::size_t grain, const ChunkTask& task) override {
+            return inner_->parallel_for(count, grain, task);
+        }
+        StatusOr<std::future<Status>> submit(Task task) override {
+            if (throw_next_) {
+                throw_next_ = false;
+                throw std::runtime_error("submit threw");
+            }
+            return inner_->submit(std::move(task));
+        }
+        std::size_t size() const noexcept override { return 1; }
+
+      private:
+        std::shared_ptr<ManualExecutor> inner_;
+        bool throw_next_ = true;
+    };
+
+    auto wal = std::make_shared<FakeWal>();
+    auto raw_exec = std::make_shared<ManualExecutor>(false);
+    auto pool = std::make_shared<ThrowingOncePool>(raw_exec);
+    auto backend = std::make_shared<FakeMergeBackend>(4);
+    CoreLsmDependencies deps;
+    deps.config = make_config({.dim = 4, .seal_threshold = 1, .merge_factor = 2});
+    deps.active_factory = [](SegmentId id) -> StatusOr<std::shared_ptr<MutableSegment>> {
+        return std::shared_ptr<MutableSegment>(std::make_shared<FakeMutableSegment>(id, 4));
+    };
+    deps.wal = wal;
+    deps.background_pool = pool.get();
+    deps.merge_backend = backend;
+    auto idx = CoreLsmIndex::create(std::move(deps)).value();
+
+    ASSERT_TRUE(idx->insert(make_vec(4, 1), 1).ok());
+    EXPECT_THROW((void)idx->insert(make_vec(4, 2), 2), std::runtime_error);
+    EXPECT_FALSE(idx->is_poisoned());
+    EXPECT_EQ(idx->pending_merge_count(), 0U);
+    ASSERT_TRUE(idx->schedule_merges().ok());
+    ASSERT_EQ(raw_exec->run_all(), 1U);
+    ASSERT_EQ(idx->cascade_entries().size(), 1U);
+    EXPECT_EQ(idx->cascade_entries()[0].level, 1U);
+    EXPECT_TRUE(idx->shutdown(true).ok());
 }
 
 } // namespace

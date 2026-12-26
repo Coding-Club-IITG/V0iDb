@@ -53,10 +53,41 @@ struct SealedSegmentRecord {
     std::vector<VecId> physical_ids;
 };
 
-void prune_ready_futures(std::vector<std::future<Status>>& futures) {
-    std::erase_if(futures, [](std::future<Status>& fut) {
-        return !fut.valid() || fut.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-    });
+Status consume_future(std::future<Status>& fut) {
+    if (!fut.valid()) {
+        return {};
+    }
+    try {
+        return fut.get();
+    } catch (const std::bad_alloc&) {
+        return {StatusCode::resource_exhausted, "merge future oom"};
+    } catch (const std::exception& ex) {
+        try {
+            return {StatusCode::internal, ex.what()};
+        } catch (...) {
+            return {StatusCode::internal, "merge threw"};
+        }
+    } catch (...) {
+        return {StatusCode::internal, "merge threw"};
+    }
+}
+
+std::vector<std::future<Status>> take_ready_futures(std::vector<std::future<Status>>& futures) {
+    std::vector<std::future<Status>> ready;
+    auto it = futures.begin();
+    while (it != futures.end()) {
+        if (!it->valid()) {
+            it = futures.erase(it);
+            continue;
+        }
+        if (it->wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            ready.push_back(std::move(*it));
+            it = futures.erase(it);
+            continue;
+        }
+        ++it;
+    }
+    return ready;
 }
 
 // Tracks CoreState pointers currently inside schedule_ready_merges() on this thread
@@ -136,6 +167,7 @@ struct CoreLsmIndex::CoreState {
     Status poison_status;
     bool shutting_down = false;
     Status last_merge_status;
+    Status unreported_async_merge_error;
     // Counts threads between reserving a job under mu and either aborting a failed submit
     // or completing future registration/inline execution, preventing premature shutdown().
     std::size_t active_submissions = 0;
@@ -1042,10 +1074,7 @@ Status CoreLsmIndex::shutdown(bool wait_for_pending) {
             state_->in_flight_futures.clear();
             lock.unlock();
             for (auto& fut : futures) {
-                if (!fut.valid()) {
-                    continue;
-                }
-                const Status task_status = fut.get();
+                const Status task_status = consume_future(fut);
                 if (!task_status.ok() && first_error.ok()) {
                     first_error = task_status;
                 }
@@ -1061,6 +1090,10 @@ Status CoreLsmIndex::shutdown(bool wait_for_pending) {
         }
         break;
     }
+    if (first_error.ok() && !state_->unreported_async_merge_error.ok()) {
+        first_error = state_->unreported_async_merge_error;
+    }
+    state_->unreported_async_merge_error = {};
     return first_error;
 }
 
@@ -1069,6 +1102,32 @@ Status CoreLsmIndex::schedule_merges() {
 }
 
 Status CoreLsmIndex::schedule_vacuum(SegmentId segment_id) {
+    // Consume any already-completed async futures outside state_->mu before reserving so
+    // task failures and exceptions are never silently discarded.
+    {
+        std::vector<std::future<Status>> ready;
+        {
+            std::lock_guard<std::mutex> lock(state_->mu);
+            ready = take_ready_futures(state_->in_flight_futures);
+        }
+        Status first_drained_err;
+        for (auto& fut : ready) {
+            const Status st = consume_future(fut);
+            if (!st.ok() && first_drained_err.ok()) {
+                first_drained_err = st;
+            }
+        }
+        if (!first_drained_err.ok()) {
+            std::lock_guard<std::mutex> lock(state_->mu);
+            if (!state_->poisoned) {
+                state_->last_merge_status = first_drained_err;
+            }
+            if (state_->unreported_async_merge_error.ok()) {
+                state_->unreported_async_merge_error = first_drained_err;
+            }
+        }
+    }
+
     MergeTaskSpec spec;
     {
         std::lock_guard<std::mutex> lock(state_->mu);
@@ -1078,7 +1137,6 @@ Status CoreLsmIndex::schedule_vacuum(SegmentId segment_id) {
         if (state_->poisoned) {
             return state_->poison_status;
         }
-        prune_ready_futures(state_->in_flight_futures);
         auto job_or = state_->cascade.reserve_single(segment_id);
         if (!job_or.ok()) {
             return job_or.status();
@@ -1156,7 +1214,26 @@ StatusOr<bool> CoreLsmIndex::submit_reserved_job(const std::shared_ptr<CoreState
             }
         }
 
-        const MergeTaskResult result = task_state->merge_backend->execute(spec);
+        MergeTaskResult result;
+        try {
+            result = task_state->merge_backend->execute(spec);
+        } catch (const std::bad_alloc&) {
+            const Status err{StatusCode::resource_exhausted, "merge backend oom"};
+            std::lock_guard<std::mutex> lock(task_state->mu);
+            task_state->last_merge_status = err;
+            task_state->poison_locked(err);
+            task_state->cv.notify_all();
+            return err;
+        } catch (...) {
+            // An uncaught exception from execute() has an uncertain durable commit outcome;
+            // poison rather than blindly releasing/rescheduling the reservation.
+            const Status err{StatusCode::internal, "merge threw"};
+            std::lock_guard<std::mutex> lock(task_state->mu);
+            task_state->last_merge_status = err;
+            task_state->poison_locked(err);
+            task_state->cv.notify_all();
+            return err;
+        }
         Status apply_status = apply_merge_result(task_state, spec, result);
         if (!apply_status.ok()) {
             return apply_status;
@@ -1188,10 +1265,13 @@ StatusOr<bool> CoreLsmIndex::submit_reserved_job(const std::shared_ptr<CoreState
         fut.valid() && fut.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
     if (already_ready) {
         // Drain outside state->mu while active_submissions still holds shutdown(true).
-        const Status task_status = fut.get();
+        const Status task_status = consume_future(fut);
         cleanup.committed = true;
         {
             std::lock_guard<std::mutex> lock(state->mu);
+            if (!task_status.ok() && !state->poisoned) {
+                state->last_merge_status = task_status;
+            }
             --state->active_submissions;
             state->cv.notify_all();
         }
@@ -1216,14 +1296,50 @@ Status CoreLsmIndex::schedule_ready_merges(const std::shared_ptr<CoreState>& sta
     }
     ScheduleScopeGuard schedule_guard(state.get());
 
+    bool first_iteration = true;
     while (true) {
+        // Drain completed async futures outside state->mu so errors/exceptions are preserved.
+        Status drained_error;
+        {
+            std::vector<std::future<Status>> ready;
+            {
+                std::lock_guard<std::mutex> lock(state->mu);
+                ready = take_ready_futures(state->in_flight_futures);
+            }
+            for (auto& fut : ready) {
+                const Status st = consume_future(fut);
+                if (!st.ok() && drained_error.ok()) {
+                    drained_error = st;
+                }
+            }
+            if (!drained_error.ok()) {
+                bool poisoned_now = false;
+                {
+                    std::lock_guard<std::mutex> lock(state->mu);
+                    poisoned_now = state->poisoned;
+                    if (!state->poisoned) {
+                        state->last_merge_status = drained_error;
+                    }
+                    if (state->unreported_async_merge_error.ok()) {
+                        state->unreported_async_merge_error = drained_error;
+                    }
+                }
+                // Stop immediately if poisoned or if a failure completed mid-pass (prevents tight
+                // retry loops). A fresh explicit schedule_merges() while healthy may retry after
+                // preserving the drained error in last_merge_status and for shutdown(true).
+                if (!first_iteration || poisoned_now) {
+                    return drained_error;
+                }
+            }
+        }
+        first_iteration = false;
+
         MergeTaskSpec spec;
         {
             std::lock_guard<std::mutex> lock(state->mu);
             if (state->shutting_down || state->poisoned) {
                 return {};
             }
-            prune_ready_futures(state->in_flight_futures);
             auto job_or = state->cascade.reserve_next_merge();
             if (!job_or.ok()) {
                 state->last_merge_status = job_or.status();

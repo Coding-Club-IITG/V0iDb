@@ -195,6 +195,7 @@ class PersistenceCoordinator final {
     bool persistence_poisoned_ = false;
     Status persistence_poison_status_;
     std::uint64_t retirement_fence_epoch_ = 1;
+    std::uint64_t min_retained_fence_epoch_ = 0;
     std::unordered_map<MergeJobId, std::vector<VecId>> pending_publication_retirements_;
     std::deque<MergeRetirementRecord> recent_retirements_;
     std::unordered_map<SegmentId, std::weak_ptr<RetirementToken>> tracked_segments_;
