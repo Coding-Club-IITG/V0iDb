@@ -253,6 +253,48 @@ target_link_libraries(vdb_lsm_test_doubles_tests
 )
 gtest_discover_tests(vdb_lsm_test_doubles_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
 
+add_executable(vdb_lsm_manifest_tests unit/lsm/manifest_test.cpp)
+target_include_directories(vdb_lsm_manifest_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests/unit/lsm)
+target_link_libraries(vdb_lsm_manifest_tests
+    PRIVATE
+        vdb::lsm
+        vdb_build_options
+        vdb_sanitizers
+        Threads::Threads
+        GTest::gtest_main
+)
+gtest_discover_tests(vdb_lsm_manifest_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
+add_executable(vdb_lsm_merge_tests unit/lsm/merge_test.cpp)
+target_include_directories(vdb_lsm_merge_tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/tests/unit/lsm
+)
+target_link_libraries(vdb_lsm_merge_tests
+    PRIVATE
+        vdb::lsm
+        vdb::formats
+        vdb_build_options
+        vdb_sanitizers
+        Threads::Threads
+        GTest::gtest_main
+)
+gtest_discover_tests(vdb_lsm_merge_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
+add_executable(vdb_lsm_recovery_vacuum_tests unit/lsm/recovery_vacuum_test.cpp)
+target_include_directories(vdb_lsm_recovery_vacuum_tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/tests/unit/lsm
+)
+target_link_libraries(vdb_lsm_recovery_vacuum_tests
+    PRIVATE
+        vdb::lsm
+        vdb_build_options
+        vdb_sanitizers
+        Threads::Threads
+        GTest::gtest_main
+)
+gtest_discover_tests(vdb_lsm_recovery_vacuum_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
 add_executable(vdb_lsm_index_tests
     unit/lsm/lsm_index_test.cpp
     unit/lsm/lsm_tombstone_integration_test.cpp
