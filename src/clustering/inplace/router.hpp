@@ -4,10 +4,9 @@
 //
 // exhaustive: every posting, scored. This is the mode the repair-equivalence gate runs in
 //             (design note section 7.1), so beam misses cannot masquerade as repair bugs.
-// beam:       descent over the active segment's hierarchy. beam_descend below is a local
-//             STAND-IN for routing::descend (static team).
-//             It reads the same routing::HierarchyView and returns the same ordering, so the
-//             swap is one call site.
+// beam: route_row selects production descent when linked and beam_descend otherwise.
+// Insertion and repair both use this adapter. The old route and beam_descend entry
+// points remain available for reference comparisons.
 
 #include "active_state.hpp"
 
@@ -25,12 +24,36 @@ struct RoutingOptions {
     std::size_t beam = 16;
 };
 
-struct Scored {
-    PostingId posting = invalid_posting;
-    CentroidDistance distance = 0;
+using Scored = routing::Candidate;
+
+struct RouteResult {
+    std::vector<routing::Candidate> candidates;
 };
 
-// Unique postings sorted by (distance, posting).
+struct RoutingScratch {
+    std::vector<std::uint8_t, detail::BlockAllocator<std::uint8_t>> query;
+    std::vector<std::byte, detail::BlockAllocator<std::byte>> bytes;
+    Counters counters{};
+};
+
+// Exported level zero is indexed by PostingId, including during staged repair.
+struct RoutingView {
+    const Hierarchy& hierarchy;
+    std::size_t posting_count;
+};
+
+[[nodiscard]] Status prepare_scratch(RoutingView view, const RoutingOptions& options,
+                                     std::span<RoutingScratch> slots);
+[[nodiscard]] Status route_row(RoutingView view, VectorView input, const RoutingOptions& options,
+                               RoutingScratch& slot, RouteResult& out);
+[[nodiscard]] Status validate_route(std::span<const routing::Candidate> candidates,
+                                    std::size_t posting_count);
+
+// Work is charged even on error. Structural effects are applied by the publisher.
+void add_work(Counters& total, const Counters& work) noexcept;
+
+// Local reference implementation for differential tests. Unique postings sorted by (distance,
+// posting).
 void route(const ActiveState& state, const std::uint8_t* x, const RoutingOptions& options,
            std::vector<Scored>& out, Counters& counters);
 

@@ -40,8 +40,14 @@ gtest_discover_tests(vdb_foundation_oracle DISCOVERY_MODE PRE_TEST PROPERTIES LA
 
 find_package(Threads REQUIRED)
 add_executable(vdb_inplace_tests
+    unit/inplace/finalize_test.cpp
     unit/inplace/split_repair_test.cpp
     unit/inplace/support/inplace_support.cpp)
+if(VDB_INPLACE_INSERT_MODULES)
+    target_sources(vdb_inplace_tests PRIVATE
+        unit/inplace/insert_test.cpp
+        unit/inplace/mutable_segment_test.cpp)
+endif()
 target_include_directories(vdb_inplace_tests PRIVATE unit/inplace)
 target_link_libraries(vdb_inplace_tests PRIVATE vdb_inplace vdb::formats vdb_build_options
     Threads::Threads GTest::gtest_main)

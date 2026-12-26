@@ -25,10 +25,37 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <new>
 #include <span>
 #include <vector>
 
 namespace vdb::inplace {
+
+namespace detail {
+
+// Row strides can be 32 bytes. Only the start of the full block is guaranteed
+// to have block_alignment, including after vector growth or an ActiveState copy.
+template <class T> struct BlockAllocator {
+    using value_type = T;
+
+    BlockAllocator() = default;
+    template <class U> BlockAllocator(const BlockAllocator<U>&) noexcept {}
+
+    [[nodiscard]] T* allocate(std::size_t count) {
+        static_assert(alignof(T) <= block_alignment);
+        if (count > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
+            throw std::bad_array_new_length();
+        }
+        return static_cast<T*>(
+            ::operator new(count * sizeof(T), std::align_val_t{block_alignment}));
+    }
+    void deallocate(T* ptr, std::size_t) noexcept {
+        ::operator delete(ptr, std::align_val_t{block_alignment});
+    }
+    bool operator==(const BlockAllocator&) const noexcept = default;
+};
+
+} // namespace detail
 
 inline constexpr NodeId invalid_node = std::numeric_limits<NodeId>::max();
 
@@ -59,14 +86,14 @@ struct VectorState {
 };
 
 struct Posting {
-    std::vector<float> centroid;       // stride floats, zero padded
-    std::vector<RowId> owned;          // sorted ascending
+    std::vector<float> centroid; // stride floats, zero padded
+    std::vector<RowId> owned;    // sorted ascending
     std::vector<RowId> overlap_rows;
     std::vector<CentroidDistance> overlap_distances;
-    std::vector<RowId> nearest_of;     // reverse index R[p]: rows whose nearest is p, sorted
-    CentroidDistance radius_sq = 0;    // exact max over owned of d(x, centroid) (I4)
-    std::uint64_t generation = 0;      // bumped every time this posting splits
-    std::size_t soft_cap_until = 0;    // do not retry a failed split until owned > this
+    std::vector<RowId> nearest_of;  // reverse index R[p]: rows whose nearest is p, sorted
+    CentroidDistance radius_sq = 0; // exact max over owned of d(x, centroid) (I4)
+    std::uint64_t generation = 0;   // bumped every time this posting splits
+    std::size_t soft_cap_until = 0; // do not retry a failed split until owned > this
 
     void append_overlap(OverlapEntry entry);
     // Borrowed spans require the caller to hold the active segment read lock.
@@ -119,6 +146,8 @@ class ActiveState {
         return vectors_.data() + std::size_t{r} * stride_;
     }
     VecId external_id(RowId r) const noexcept { return ids_[r]; }
+    // May invalidate all row views. Reserve before appending under exclusive access.
+    void reserve_rows(std::size_t capacity);
     // Copies `dimension` values, zero-pads to stride, appends a default VectorState.
     RowId append_vector(std::span<const std::uint8_t> vector, VecId id);
 
@@ -139,7 +168,7 @@ class ActiveState {
     Params params_;
     std::uint32_t stride_ = 0;
     float overlap_factor_ = 0;
-    std::vector<std::uint8_t> vectors_;
+    std::vector<std::uint8_t, detail::BlockAllocator<std::uint8_t>> vectors_;
     std::vector<VecId> ids_;
 };
 
