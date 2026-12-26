@@ -2,6 +2,7 @@ add_library(vdb_lsm STATIC
     cascade.cpp
     lsm_index.cpp
     manifest.cpp
+    merge.cpp
     query_plan.cpp
     tombstones.cpp
 )
