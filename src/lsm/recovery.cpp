@@ -118,7 +118,7 @@ StatusOr<RecoveredIndex> recover_lsm_index(RecoveryOptions options) {
     if (options.index_dir.empty()) {
         return Status{StatusCode::invalid_argument, "index_dir is required"};
     }
-    if (auto st = validate(options.config); !st.ok()) {
+    if (auto st = validate_lsm_config(options.config); !st.ok()) {
         return st;
     }
     if (!options.active_factory) {

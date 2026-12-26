@@ -59,6 +59,8 @@ struct GlobalManifest {
 using ManifestFaultHook = std::function<Status(std::string_view stage)>;
 
 [[nodiscard]] Status validate_relative_path(std::string_view rel);
+[[nodiscard]] Status validate_lsm_config(const Config& config);
+[[nodiscard]] StatusOr<std::uint32_t> lsm_padded_dimension(std::uint32_t dimension);
 [[nodiscard]] Status validate_persistent_config(const Config& expected, const Config& loaded);
 [[nodiscard]] StatusOr<std::vector<std::byte>>
 encode_global_manifest(const GlobalManifest& manifest);

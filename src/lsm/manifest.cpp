@@ -272,6 +272,17 @@ Status validate_relative_path(std::string_view rel) {
     return {};
 }
 
+Status validate_lsm_config(const Config& config) {
+    return validate_config_fields(config);
+}
+
+StatusOr<std::uint32_t> lsm_padded_dimension(std::uint32_t dimension) {
+    if (dimension == 0U || dimension > max_dimension) {
+        return invalid("dimension must be in [1, 33024]");
+    }
+    return ((dimension + dimension_multiple - 1U) / dimension_multiple) * dimension_multiple;
+}
+
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 Status validate_persistent_config(const Config& expected, const Config& loaded) {
     if (expected.dimension != loaded.dimension) {

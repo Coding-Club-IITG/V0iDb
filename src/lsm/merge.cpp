@@ -179,7 +179,7 @@ CompositeMergeView::create(std::span<const MergeInputSegment> inputs, const Tomb
     if (inputs.empty()) {
         return Status{StatusCode::invalid_argument, "merge requires at least one input segment"};
     }
-    const auto expected_stride_or = padded_dimension(expected_dimension);
+    const auto expected_stride_or = lsm_padded_dimension(expected_dimension);
     if (!expected_stride_or.ok()) {
         return expected_stride_or.status();
     }
@@ -280,7 +280,7 @@ PersistentMergeBackend::PersistentMergeBackend(PersistentMergeBackendOptions opt
 
 StatusOr<std::shared_ptr<PersistentMergeBackend>>
 PersistentMergeBackend::create(PersistentMergeBackendOptions options) {
-    if (auto st = validate(options.config); !st.ok()) {
+    if (auto st = validate_lsm_config(options.config); !st.ok()) {
         return st;
     }
     if (!options.builder) {
