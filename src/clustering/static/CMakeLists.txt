@@ -15,3 +15,11 @@ target_link_libraries(vdb_static_assign
     PUBLIC vdb_contracts vdb::routing vdb_sanitizers
     PRIVATE vdb_build_options
 )
+
+add_library(vdb_static_builder STATIC segment_builder.cpp)
+add_library(vdb::static_builder ALIAS vdb_static_builder)
+target_include_directories(vdb_static_builder PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(vdb_static_builder
+    PUBLIC vdb_contracts vdb_sanitizers
+    PRIVATE vdb::api vdb::static_clustering vdb::static_assign vdb::formats vdb_build_options
+)

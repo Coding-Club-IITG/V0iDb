@@ -255,7 +255,7 @@ gtest_discover_tests(vdb_static_assign_oracle
 add_executable(vdb_static_pipeline_tests unit/static/static_pipeline_test.cpp)
 target_include_directories(vdb_static_pipeline_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support)
 target_link_libraries(vdb_static_pipeline_tests PRIVATE
-    vdb::static_clustering vdb::static_assign vdb::formats vdb_build_options Threads::Threads
-    GTest::gtest_main)
+    vdb::static_clustering vdb::static_assign vdb::static_builder vdb::formats vdb_build_options
+    Threads::Threads GTest::gtest_main)
 gtest_discover_tests(vdb_static_pipeline_tests
     DISCOVERY_MODE PRE_TEST PROPERTIES LABELS "unit;static_clustering;static_assign")
