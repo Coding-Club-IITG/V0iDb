@@ -146,6 +146,8 @@ class PersistenceCoordinator final {
     void acknowledge_merge_published(MergeJobId job_id);
     [[nodiscard]] StatusOr<CheckpointEntry> create_checkpoint();
     [[nodiscard]] StatusOr<CheckpointEntry> create_checkpoint(Lsn wal_lsn);
+    // Persists a conservative WAL truncation boundary BEFORE calling Wal::truncate().
+    // Once replaced on disk, history <= through may be unavailable even if truncation fails.
     [[nodiscard]] Status mark_wal_truncated(Lsn through);
 
     [[nodiscard]] std::shared_ptr<const Segment>
@@ -177,7 +179,7 @@ class PersistenceCoordinator final {
         std::unordered_map<std::uint64_t, std::vector<std::string>> checkpoint_segment_dirs);
 
     [[nodiscard]] DurableWriteResult persist_manifest_locked(const GlobalManifest& next_manifest,
-                                                               const ManifestFaultHook& hook);
+                                                             const ManifestFaultHook& hook);
     void latch_post_replace_poison_locked(const Status& status,
                                           const GlobalManifest& committed_manifest);
     void prune_deleted_obsolete_dirs_locked(GlobalManifest& manifest) const;
@@ -193,6 +195,7 @@ class PersistenceCoordinator final {
     bool persistence_poisoned_ = false;
     Status persistence_poison_status_;
     std::uint64_t retirement_fence_epoch_ = 1;
+    std::uint64_t min_retained_fence_epoch_ = 0;
     std::unordered_map<MergeJobId, std::vector<VecId>> pending_publication_retirements_;
     std::deque<MergeRetirementRecord> recent_retirements_;
     std::unordered_map<SegmentId, std::weak_ptr<RetirementToken>> tracked_segments_;

@@ -826,8 +826,12 @@ StatusOr<std::vector<std::byte>> read_file_bytes(const std::filesystem::path& pa
 
 PersistenceCoordinator::RetirementToken::~RetirementToken() {
     if (armed.load(std::memory_order_acquire) && !dir.empty()) {
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
+        try {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        } catch (...) { // NOLINT(bugprone-empty-catch)
+            // Destructor cleanup must not throw.
+        }
     }
 }
 
@@ -1027,6 +1031,10 @@ Status PersistenceCoordinator::commit_seal(const SealCommit& commit, std::string
 
     const std::uint64_t seal_baseline_epoch =
         token.has_value() ? token->generation_at_start : retirement_fence_epoch_;
+    if (seal_baseline_epoch < min_retained_fence_epoch_) {
+        return {StatusCode::failed_precondition,
+                "seal token predates evicted merge retirement history; retry seal"};
+    }
 
     // Filter out IDs already retired by either:
     // 1. Committed merges still awaiting CoreLsmIndex::apply_merge_result publication, or
@@ -1241,6 +1249,40 @@ PersistenceCoordinator::commit_merge_with_outcome(const MergePublishRequest& req
         }
     }
 
+    // Pre-allocate post-commit bookkeeping structures before replacing MANIFEST on disk so
+    // allocation failures do not occur after durable replacement succeeds.
+    std::unordered_map<MergeJobId, std::vector<VecId>> staged_pending_entry;
+    MergeRetirementRecord staged_recent_record;
+    bool have_staged_pending_node = false;
+    bool have_staged_recent_record = false;
+    try {
+        if (candidate_tombstones) {
+            if (request.job_id != 0U) {
+                const auto existing_it = pending_publication_retirements_.find(request.job_id);
+                if (existing_it != pending_publication_retirements_.end()) {
+                    existing_it->second.reserve(existing_it->second.size() +
+                                                request.reclaimed_ids.size());
+                } else {
+                    pending_publication_retirements_.reserve(
+                        pending_publication_retirements_.size() + 1U);
+                    staged_pending_entry.emplace(request.job_id, request.reclaimed_ids);
+                    have_staged_pending_node = true;
+                }
+            } else {
+                staged_recent_record.fence_epoch = retirement_fence_epoch_ + 1U;
+                staged_recent_record.reclaimed_ids = request.reclaimed_ids;
+                have_staged_recent_record = true;
+            }
+        }
+        if (!checkpoint_protected_retired.empty()) {
+            checkpoint_held_tokens_.reserve(checkpoint_held_tokens_.size() +
+                                            checkpoint_protected_retired.size());
+        }
+    } catch (const std::bad_alloc&) {
+        return {Status{StatusCode::resource_exhausted, "merge bookkeeping oom"},
+                MergeOutcomeState::failed_before_commit};
+    }
+
     const DurableWriteResult write_res = persist_manifest_locked(next, fault_hook_);
     if (!write_res.status.ok()) {
         if (write_res.replaced_on_disk()) {
@@ -1250,43 +1292,64 @@ PersistenceCoordinator::commit_merge_with_outcome(const MergePublishRequest& req
         return {write_res.status, MergeOutcomeState::failed_before_commit};
     }
 
-    if (candidate_tombstones) {
-        durable_tombstones_ = std::move(candidate_tombstones);
-        if (request.job_id != 0U) {
-            auto& entry = pending_publication_retirements_[request.job_id];
-            entry.insert(entry.end(), request.reclaimed_ids.begin(), request.reclaimed_ids.end());
-        } else {
-            ++retirement_fence_epoch_;
-            recent_retirements_.push_back(
-                MergeRetirementRecord{retirement_fence_epoch_, request.reclaimed_ids});
-            while (recent_retirements_.size() > kMaxRecentRetirements) {
-                recent_retirements_.pop_front();
+    // Post-replace bookkeeping: latch post-replace poison if any unexpected throw occurs.
+    try {
+        if (candidate_tombstones) {
+            durable_tombstones_ = std::move(candidate_tombstones);
+            if (request.job_id != 0U) {
+                if (have_staged_pending_node) {
+                    auto node = staged_pending_entry.extract(staged_pending_entry.begin());
+                    pending_publication_retirements_.insert(std::move(node));
+                } else if (const auto existing_it =
+                               pending_publication_retirements_.find(request.job_id);
+                           existing_it != pending_publication_retirements_.end()) {
+                    existing_it->second.insert(existing_it->second.end(),
+                                               request.reclaimed_ids.begin(),
+                                               request.reclaimed_ids.end());
+                }
+            } else if (have_staged_recent_record) {
+                ++retirement_fence_epoch_;
+                staged_recent_record.fence_epoch = retirement_fence_epoch_;
+                recent_retirements_.push_back(std::move(staged_recent_record));
+                while (recent_retirements_.size() > kMaxRecentRetirements) {
+                    min_retained_fence_epoch_ = std::max(min_retained_fence_epoch_,
+                                                         recent_retirements_.front().fence_epoch);
+                    recent_retirements_.pop_front();
+                }
             }
         }
-    }
 
-    for (const auto& [seg_id, rel_dir] : checkpoint_protected_retired) {
-        const auto it = tracked_segments_.find(seg_id);
-        if (it != tracked_segments_.end()) {
-            checkpoint_held_tokens_[rel_dir] = it->second;
-            tracked_segments_.erase(it);
-        }
-    }
-
-    // Arm retirement tokens ONLY after manifest replacement is durable and unreferenced
-    // by any retained checkpoint.
-    for (const SegmentId obs_id : unreferenced_arm_ids) {
-        const auto it = tracked_segments_.find(obs_id);
-        if (it != tracked_segments_.end()) {
-            if (auto tok = it->second.lock()) {
-                tok->armed.store(true, std::memory_order_release);
+        for (const auto& [seg_id, rel_dir] : checkpoint_protected_retired) {
+            const auto it = tracked_segments_.find(seg_id);
+            if (it != tracked_segments_.end()) {
+                checkpoint_held_tokens_.insert_or_assign(rel_dir, it->second);
+                tracked_segments_.erase(it);
             }
-            tracked_segments_.erase(it);
         }
-    }
 
-    manifest_ = std::move(next);
-    return {{}, MergeOutcomeState::succeeded_committed};
+        // Arm retirement tokens ONLY after manifest replacement is durable and unreferenced
+        // by any retained checkpoint.
+        for (const SegmentId obs_id : unreferenced_arm_ids) {
+            const auto it = tracked_segments_.find(obs_id);
+            if (it != tracked_segments_.end()) {
+                if (auto tok = it->second.lock()) {
+                    tok->armed.store(true, std::memory_order_release);
+                }
+                tracked_segments_.erase(it);
+            }
+        }
+
+        manifest_ = std::move(next);
+        return {{}, MergeOutcomeState::succeeded_committed};
+    } catch (const std::bad_alloc&) {
+        const Status err{StatusCode::resource_exhausted, "merge post-commit oom"};
+        latch_post_replace_poison_locked(err, next);
+        return {err, MergeOutcomeState::failed_after_commit};
+    } catch (...) {
+        const Status err{StatusCode::internal, "merge post-commit threw"};
+        latch_post_replace_poison_locked(err, next);
+        return {err, MergeOutcomeState::failed_after_commit};
+    }
 }
 
 Status PersistenceCoordinator::commit_merge(const MergePublishRequest& request) {
@@ -1305,6 +1368,8 @@ void PersistenceCoordinator::acknowledge_merge_published(MergeJobId job_id) {
             MergeRetirementRecord{retirement_fence_epoch_, std::move(it->second)});
         pending_publication_retirements_.erase(it);
         while (recent_retirements_.size() > kMaxRecentRetirements) {
+            min_retained_fence_epoch_ =
+                std::max(min_retained_fence_epoch_, recent_retirements_.front().fence_epoch);
             recent_retirements_.pop_front();
         }
     }

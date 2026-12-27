@@ -110,14 +110,6 @@ StatusOr<VectorBlock> CompositeVectorStore::block(RowId first, std::size_t count
     }
 
     const BlockKey key{first, count};
-    {
-        std::lock_guard<std::mutex> lock(scratch_mu_);
-        if (const auto it = scratch_index_.find(key); it != scratch_index_.end()) {
-            scratch_lru_.splice(scratch_lru_.begin(), scratch_lru_, it->second);
-            return VectorBlock{it->second->aligned_view, count, dimension_, stride_};
-        }
-    }
-
     if (count > std::numeric_limits<std::size_t>::max() / stride_) {
         return Status{StatusCode::resource_exhausted, "composite block byte size overflow"};
     }
@@ -125,15 +117,57 @@ StatusOr<VectorBlock> CompositeVectorStore::block(RowId first, std::size_t count
     if (total_bytes > std::numeric_limits<std::size_t>::max() - block_alignment) {
         return Status{StatusCode::resource_exhausted, "composite block alignment overflow"};
     }
+    const std::size_t alloc_bytes = total_bytes + block_alignment;
+
+    {
+        std::lock_guard<std::mutex> lock(scratch_mu_);
+        if (const auto it = scratch_index_.find(key); it != scratch_index_.end()) {
+            return VectorBlock{it->second->aligned_view, count, dimension_, stride_};
+        }
+        // Account for both committed and in-flight allocations before allocating so concurrent
+        // callers cannot exceed max_scratch_bytes_. Backing storage is never evicted while this
+        // store lives, keeping every returned VectorBlock span valid.
+        if (alloc_bytes > max_scratch_bytes_ ||
+            current_scratch_bytes_ > max_scratch_bytes_ - alloc_bytes ||
+            reserved_scratch_bytes_ > max_scratch_bytes_ - alloc_bytes - current_scratch_bytes_) {
+            return Status{StatusCode::resource_exhausted,
+                          "composite block scratch budget exceeded"};
+        }
+        reserved_scratch_bytes_ += alloc_bytes;
+    }
+
+    struct ScratchReservation {
+        std::mutex& mu;
+        std::size_t& reserved;
+        std::size_t bytes;
+        bool active = true;
+        void release_locked() noexcept {
+            if (active) {
+                reserved -= bytes;
+                active = false;
+            }
+        }
+        ~ScratchReservation() {
+            if (!active) {
+                return;
+            }
+            try {
+                std::lock_guard<std::mutex> lock(mu);
+                release_locked();
+            } catch (...) { // NOLINT(bugprone-empty-catch)
+                // Unwinding cleanup must not terminate.
+            }
+        }
+    } reservation{scratch_mu_, reserved_scratch_bytes_, alloc_bytes, true};
 
     try {
-        AlignedBlockBuffer buf;
-        buf.key = key;
-        buf.storage.resize(total_bytes + block_alignment);
-        const auto raw_addr = reinterpret_cast<std::uintptr_t>(buf.storage.data());
+        auto buf = std::make_unique<AlignedBlockBuffer>();
+        buf->key = key;
+        buf->storage.resize(alloc_bytes);
+        const auto raw_addr = reinterpret_cast<std::uintptr_t>(buf->storage.data());
         const std::size_t misalign = raw_addr % block_alignment;
         const std::size_t shift = misalign == 0U ? 0U : (block_alignment - misalign);
-        std::uint8_t* aligned_ptr = buf.storage.data() + shift;
+        std::uint8_t* aligned_ptr = buf->storage.data() + shift;
 
         std::size_t offset_rows = 0;
         while (offset_rows < count) {
@@ -162,24 +196,24 @@ StatusOr<VectorBlock> CompositeVectorStore::block(RowId first, std::size_t count
                       aligned_ptr + static_cast<std::ptrdiff_t>(offset_rows * stride_));
             offset_rows += run_len;
         }
-        buf.aligned_view = std::span<const std::uint8_t>(aligned_ptr, total_bytes);
+        buf->aligned_view = std::span<const std::uint8_t>(aligned_ptr, total_bytes);
 
         std::lock_guard<std::mutex> lock(scratch_mu_);
+        reservation.release_locked();
         if (const auto existing = scratch_index_.find(key); existing != scratch_index_.end()) {
-            scratch_lru_.splice(scratch_lru_.begin(), scratch_lru_, existing->second);
             return VectorBlock{existing->second->aligned_view, count, dimension_, stride_};
         }
-        const std::size_t entry_bytes = buf.storage.size();
-        scratch_lru_.push_front(std::move(buf));
-        scratch_index_[key] = scratch_lru_.begin();
-        current_scratch_bytes_ += entry_bytes;
-        while (current_scratch_bytes_ > max_scratch_bytes_ && scratch_lru_.size() > 1U) {
-            const AlignedBlockBuffer& victim = scratch_lru_.back();
-            current_scratch_bytes_ -= victim.storage.size();
-            scratch_index_.erase(victim.key);
-            scratch_lru_.pop_back();
+        const AlignedBlockBuffer* raw_ptr = buf.get();
+        const std::size_t entry_bytes = buf->storage.size();
+        scratch_blocks_.push_back(std::move(buf));
+        try {
+            scratch_index_.emplace(key, raw_ptr);
+        } catch (...) {
+            scratch_blocks_.pop_back();
+            throw;
         }
-        return VectorBlock{scratch_lru_.front().aligned_view, count, dimension_, stride_};
+        current_scratch_bytes_ += entry_bytes;
+        return VectorBlock{raw_ptr->aligned_view, count, dimension_, stride_};
     } catch (const std::bad_alloc&) {
         return Status{StatusCode::resource_exhausted, "unable to allocate composite block"};
     }
@@ -187,7 +221,7 @@ StatusOr<VectorBlock> CompositeVectorStore::block(RowId first, std::size_t count
 
 std::size_t CompositeVectorStore::cached_block_count() const {
     std::lock_guard<std::mutex> lock(scratch_mu_);
-    return scratch_lru_.size();
+    return scratch_blocks_.size();
 }
 
 std::size_t CompositeVectorStore::cached_scratch_bytes() const {

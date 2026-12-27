@@ -97,18 +97,18 @@ struct CoreLsmDependencies {
 
 struct CoreLsmPersistenceHooks {
     using SealTokenProvider = std::function<std::uint64_t()>;
-    using SealCommitWithToken =
-        std::function<Status(const SealCommit&, std::uint64_t seal_token)>;
+    using SealCommitWithToken = std::function<Status(const SealCommit&, std::uint64_t seal_token)>;
     using SealSegmentTracker = std::function<StatusOr<std::shared_ptr<const Segment>>(
         SegmentId id, std::shared_ptr<const Segment> sealed)>;
     using MergePublicationAck = std::function<void(MergeJobId job_id)>;
-    using WalTruncationRecorder = std::function<Status(Lsn through)>;
+    // Persists a conservative WAL truncation boundary BEFORE calling Wal::truncate().
+    using WalTruncationPreparer = std::function<Status(Lsn through)>;
 
     SealTokenProvider begin_seal_token;
     SealCommitWithToken seal_persistence_with_token;
     SealSegmentTracker seal_segment_tracker;
     MergePublicationAck on_merge_published;
-    WalTruncationRecorder on_wal_truncated;
+    WalTruncationPreparer prepare_wal_truncation;
 };
 
 struct CoreLsmRestoredSegment {
@@ -130,6 +130,11 @@ struct CoreLsmRestoreState {
     std::vector<VecId> tombstone_ids;
     std::vector<CoreLsmRestoredSegment> sealed_segments;
     std::vector<CoreLsmRestoredReclaimWatermark> reclaimed_watermarks;
+    // Optional replayed active segment adopted as-is instead of allocating an empty one.
+    std::shared_ptr<MutableSegment> active_segment;
+    SegmentId active_id = 0;
+    std::vector<VecId> active_physical_ids;
+    Lsn last_wal_lsn = 0;
 };
 
 struct SealedSegmentSummary {

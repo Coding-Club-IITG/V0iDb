@@ -19,7 +19,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -36,9 +35,11 @@ struct SurvivingRowRef {
 };
 
 // Zero-copy VectorStore view over pinned SegmentRead guards for surviving rows.
-// Non-contiguous/cross-segment block() spans are assembled into a bounded LRU
-// cache of 64-byte-aligned buffers so repeated accesses reuse memory and large
-// merges stay within max_scratch_bytes.
+// Non-contiguous/cross-segment block() spans are assembled into a stable,
+// non-evicting pool of 64-byte-aligned buffers so returned VectorBlock views
+// remain valid for the store's lifetime. Requests that would exceed
+// max_scratch_bytes fail cleanly with StatusCode::resource_exhausted before
+// publication instead of evicting backing memory.
 class CompositeVectorStore final : public VectorStore {
   public:
     static constexpr std::size_t kDefaultMaxScratchBytes = 32ULL * 1024ULL * 1024ULL;
@@ -90,10 +91,10 @@ class CompositeVectorStore final : public VectorStore {
     std::shared_ptr<const std::vector<std::unique_ptr<SegmentRead>>> guards_;
     std::shared_ptr<const std::vector<SurvivingRowRef>> rows_;
     mutable std::mutex scratch_mu_;
-    mutable std::list<AlignedBlockBuffer> scratch_lru_;
-    mutable std::unordered_map<BlockKey, std::list<AlignedBlockBuffer>::iterator, BlockKeyHash>
-        scratch_index_;
+    mutable std::vector<std::unique_ptr<AlignedBlockBuffer>> scratch_blocks_;
+    mutable std::unordered_map<BlockKey, const AlignedBlockBuffer*, BlockKeyHash> scratch_index_;
     mutable std::size_t current_scratch_bytes_ = 0;
+    mutable std::size_t reserved_scratch_bytes_ = 0;
 };
 
 // Zero-copy MetadataStore view borrowing bytes directly from pinned SegmentRead guards.

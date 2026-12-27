@@ -27,6 +27,12 @@ namespace vdb::lsm {
 using SegmentOpener = std::function<StatusOr<std::shared_ptr<const Segment>>(
     const std::filesystem::path& segment_dir, SegmentId expected_id)>;
 
+// Optional adapter persisting an in-memory sealed segment (for example via
+// vdb::inplace::persist_segment) into an unpublished staging directory.
+using SealSegmentPersister = std::function<StatusOr<std::shared_ptr<const Segment>>(
+    const Segment& sealed, SegmentId id, const std::filesystem::path& staging_dir,
+    const Config& config)>;
+
 struct RecoveryOptions {
     std::filesystem::path index_dir;
     Config config;
@@ -39,7 +45,9 @@ struct RecoveryOptions {
     std::shared_ptr<MergeBackend> custom_merge_backend;
     // Optional override (for tests); if null, opens on-disk segments via segment_io.
     SegmentOpener segment_opener;
-    // Optional extra hook called on each seal after manifest commit.
+    // Optional adapter persisting sealed in-memory segments into staging before manifest commit.
+    SealSegmentPersister seal_segment_persister;
+    // Optional extra hook called on each seal BEFORE manifest commit.
     std::function<Status(const SealCommit&)> on_seal_hook;
     bool verify_segments_on_open = true;
     std::size_t max_retained_checkpoints = 4;
@@ -61,9 +69,10 @@ struct RecoveredIndex {
 // Removes orphaned .tmp files, unpublished staging directories, pending obsolete
 // directories, and unreferenced segment directories absent from committed_manifest
 // and any protected checkpoint segment directories.
-[[nodiscard]] StatusOr<std::size_t> cleanup_orphaned_storage(
-    const std::filesystem::path& index_dir, const GlobalManifest& committed_manifest,
-    std::span<const std::string> protected_relative_dirs = {});
+[[nodiscard]] StatusOr<std::size_t>
+cleanup_orphaned_storage(const std::filesystem::path& index_dir,
+                         const GlobalManifest& committed_manifest,
+                         std::span<const std::string> protected_relative_dirs = {});
 
 // Opens or recovers an index from index_dir, validates persistent configuration,
 // verifies segments, restores tombstones + cascade, replays outstanding WAL records
