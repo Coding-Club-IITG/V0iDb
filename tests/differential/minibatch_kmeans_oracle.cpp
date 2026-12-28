@@ -41,9 +41,9 @@ OracleResult fit_serial(const TestVectors& vectors, const KMeansOptions& options
     const auto dimension = vectors.dimension();
     const auto rows_per_batch = std::min<std::uint64_t>(vectors.size(), options.batch_size);
     const auto batches_per_epoch = (vectors.size() + rows_per_batch - 1) / rows_per_batch;
-    const auto steps = options.max_iterations == 0 ? batches_per_epoch : options.max_iterations;
+    const auto steps =
+        options.max_iterations == 0 ? batches_per_epoch * options.epochs : options.max_iterations;
     std::vector<std::uint64_t> seen(k, 0), epoch_counts(k, 0);
-    auto completed_frozen = fit.cluster_counts;
     std::uint64_t epoch_rows = 0, batches_in_epoch = 0;
     for (std::uint64_t step = 0; step < steps; ++step) {
         auto sampled = detail::sample_minibatch_rows(vectors.size(), options.batch_size, random);
@@ -65,10 +65,11 @@ OracleResult fit_serial(const TestVectors& vectors, const KMeansOptions& options
                     squared_distance += difference * difference;
                 }
                 ++result.distances;
-                // Baseline literals intentionally independent of the production
-                // penalty calculation, so a changed weight/target is detected.
-                const auto score = static_cast<double>(squared_distance) +
-                                   0.25 * ((fit.cluster_counts[c] - 300.0) / 300.0);
+                // The target literal is intentionally independent of the production
+                // penalty calculation, so a changed target is detected.
+                const auto score =
+                    static_cast<double>(squared_distance) +
+                    options.capacity_weight * ((fit.cluster_counts[c] - 300.0) / 300.0);
                 if (score < best_score) {
                     best_score = score;
                     best_id = c;
@@ -100,18 +101,18 @@ OracleResult fit_serial(const TestVectors& vectors, const KMeansOptions& options
         epoch_rows += sampled.value().size();
         ++batches_in_epoch;
         if (batches_in_epoch == batches_per_epoch) {
-            completed_frozen = fit.cluster_counts;
             for (std::uint32_t c = 0; c < k; ++c) {
-                fit.cluster_counts[c] = static_cast<double>(vectors.size()) *
-                                        static_cast<double>(epoch_counts[c]) /
-                                        static_cast<double>(epoch_rows);
+                const auto observed = static_cast<double>(vectors.size()) *
+                                      static_cast<double>(epoch_counts[c]) /
+                                      static_cast<double>(epoch_rows);
+                fit.cluster_counts[c] = (1.0 - options.count_blend) * fit.cluster_counts[c] +
+                                        options.count_blend * observed;
             }
             std::fill(epoch_counts.begin(), epoch_counts.end(), 0);
             epoch_rows = 0;
             batches_in_epoch = 0;
         }
     }
-    fit.cluster_counts = std::move(completed_frozen);
     return result;
 }
 
@@ -175,6 +176,26 @@ TEST(MiniBatchKMeansOracleTest, FitsAcrossChunkBoundariesMatchSerial) {
         options.batch_size = rows; // 70001 rows creates 18 chunks, allowing 16 workers.
         options.max_iterations = 2;
         options.seed = 7;
+        check_against_serial(vectors, options);
+    }
+}
+
+TEST(MiniBatchKMeansOracleTest, EpochsWithScaledWeightAndBlendMatchSerial) {
+    TestVectors vectors(5000, 33);
+    for (std::size_t row = 0; row < 5000; ++row) {
+        for (std::size_t d = 0; d < 33; ++d) {
+            vectors.data[row * vectors.stride() + d] =
+                static_cast<std::uint8_t>((row * row + row * d * 31) % 251);
+        }
+    }
+    KMeansOptions options;
+    options.centroid_count = 16;
+    options.batch_size = 2000;
+    options.epochs = 4;
+    options.capacity_weight = 20000.0;
+    for (const auto blend : {0.25, 1.0}) {
+        SCOPED_TRACE(blend);
+        options.count_blend = blend;
         check_against_serial(vectors, options);
     }
 }

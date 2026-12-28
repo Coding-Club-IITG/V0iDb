@@ -18,6 +18,9 @@
 namespace vdb::clustering {
 namespace {
 
+// Several epochs let the blended counts settle, so the capacity penalty balances postings.
+constexpr std::uint32_t fitting_epochs = 5;
+
 struct PackedSegment {
     std::vector<std::uint8_t> vectors;
     std::vector<VecId> ids;
@@ -140,15 +143,23 @@ StatusOr<PackedSegment> build_postings(const VectorStore& vectors, const Metadat
     const auto rows = static_cast<std::size_t>(vectors.size());
     const auto count = std::max(std::size_t{1}, rows / Baseline::target_posting_size);
     // RandomState accepts one uint32 seed. Fold both halves of Config's seed for fitting.
+    const auto capacity_weight = scaled_capacity_weight(vectors, execution);
+    if (!capacity_weight.ok()) {
+        return capacity_weight.status();
+    }
     const KMeansOptions fit_options{
         .centroid_count = static_cast<std::uint32_t>(count),
-        .seed = static_cast<std::uint32_t>(config.seed ^ (config.seed >> 32U))};
+        .epochs = fitting_epochs,
+        .seed = static_cast<std::uint32_t>(config.seed ^ (config.seed >> 32U)),
+        .capacity_weight = capacity_weight.value()};
     const auto fitting = fit_minibatch_kmeans(vectors, fit_options, execution, counters.fit);
     if (!fitting.ok()) {
         return fitting.status();
     }
     const AssignOptions assign_options{.branching_factor = config.branching_factor,
-                                       .seed = config.seed};
+                                       .seed = config.seed,
+                                       .capacity_weight =
+                                           static_cast<float>(capacity_weight.value())};
     const auto assignment =
         assign_vectors(vectors, fitting.value(), assign_options, execution, counters.assign);
     if (!assignment.ok()) {

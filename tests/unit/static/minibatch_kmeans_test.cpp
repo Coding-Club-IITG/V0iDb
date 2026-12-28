@@ -282,7 +282,7 @@ TEST(MiniBatchKMeansTest, EmptyBatchesDoNotScheduleOrMutateState) {
     EXPECT_EQ(pool.calls, 0u);
 }
 
-TEST(MiniBatchKMeansTest, FreezesForSampledEpochAndReturnsLastCompletedFrozenCounts) {
+TEST(MiniBatchKMeansTest, FreezesForSampledEpochAndReturnsBlendedCounts) {
     TestVectors vectors(5, 1); // All equal: the penalty alone determines ownership.
     KMeansOptions options;
     options.centroid_count = 2;
@@ -296,14 +296,77 @@ TEST(MiniBatchKMeansTest, FreezesForSampledEpochAndReturnsLastCompletedFrozenCou
         auto result = fit_minibatch_kmeans(vectors, options, execution, counters);
         ASSERT_TRUE(result.ok());
         const auto actual_steps = steps == 0 ? 3u : steps;
-        const std::vector<double> expected =
-            actual_steps < 6
-                ? std::vector<double>{2.5, 2.5}
-                : (actual_steps < 9 ? std::vector<double>{5, 0} : std::vector<double>{0, 5});
+        const std::vector<double> expected = actual_steps < 3   ? std::vector<double>{2.5, 2.5}
+                                             : actual_steps < 6 ? std::vector<double>{3.125, 1.875}
+                                             : actual_steps < 9
+                                                 ? std::vector<double>{2.34375, 2.65625}
+                                                 : std::vector<double>{3.0078125, 1.9921875};
         EXPECT_EQ(result.value().cluster_counts, expected);
         EXPECT_EQ(counters.centroid_distances, actual_steps * 4u);
         EXPECT_EQ(pool.calls, actual_steps * 2u); // No extra full-dataset assignment.
     }
+}
+
+TEST(MiniBatchKMeansTest, EpochsRunCompletePassesOnlyWithoutAStepLimit) {
+    TestVectors vectors(5, 1);
+    KMeansOptions options;
+    options.centroid_count = 2;
+    options.batch_size = 2; // Three batches per epoch, two calls per batch.
+    options.epochs = 3;
+    for (const auto steps : {0u, 1u}) {
+        options.max_iterations = steps;
+        TestPool pool(2);
+        ExecutionContext execution{pool, pool};
+        Counters counters;
+        ASSERT_TRUE(fit_minibatch_kmeans(vectors, options, execution, counters).ok());
+        EXPECT_EQ(pool.calls, steps == 0 ? 18u : 2u);
+    }
+}
+
+TEST(MiniBatchKMeansTest, RejectsInvalidCapacityOptions) {
+    TestVectors vectors(5, 1);
+    TestPool pool(2);
+    ExecutionContext execution{pool, pool};
+    Counters counters;
+    const auto rejected = [&](auto change) {
+        KMeansOptions options;
+        options.centroid_count = 2;
+        change(options);
+        return fit_minibatch_kmeans(vectors, options, execution, counters).status().code() ==
+               StatusCode::invalid_argument;
+    };
+    constexpr auto nan = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_TRUE(rejected([](KMeansOptions& o) { o.epochs = 0; }));
+    EXPECT_TRUE(rejected([](KMeansOptions& o) { o.capacity_weight = -1.0; }));
+    EXPECT_TRUE(rejected([](KMeansOptions& o) { o.capacity_weight = nan; }));
+    EXPECT_TRUE(rejected([](KMeansOptions& o) { o.count_blend = 0.0; }));
+    EXPECT_TRUE(rejected([](KMeansOptions& o) { o.count_blend = 1.5; }));
+    EXPECT_TRUE(rejected([](KMeansOptions& o) { o.count_blend = nan; }));
+    EXPECT_EQ(pool.calls, 0u);
+}
+
+TEST(MiniBatchKMeansTest, CapacityWeightScalesWithSpreadAndIgnoresOffsets) {
+    for (const auto offset : {0u, 100u}) {
+        TestVectors vectors(5000, 2);
+        for (std::size_t row = 0; row < 5000; ++row) {
+            vectors.data[row * vectors.stride()] =
+                static_cast<std::uint8_t>(offset + (row % 2 == 0 ? 0u : 20u));
+            vectors.data[row * vectors.stride() + 1] = static_cast<std::uint8_t>(offset);
+        }
+        for (const auto workers : {1u, 4u}) {
+            TestPool pool(workers, true);
+            ExecutionContext execution{pool, pool};
+            const auto weight = scaled_capacity_weight(vectors, execution);
+            ASSERT_TRUE(weight.ok());
+            // Every row is 10 from the mean: 0.25 * 0.5 * 100.
+            EXPECT_DOUBLE_EQ(weight.value(), 12.5);
+        }
+    }
+    TestVectors failing(5000, 1);
+    failing.failed_row = 4500;
+    TestPool pool(2);
+    ExecutionContext execution{pool, pool};
+    EXPECT_EQ(scaled_capacity_weight(failing, execution).status().code(), StatusCode::io_error);
 }
 
 TEST(MiniBatchKMeansTest, FullBatchSingleClusterIsArithmeticMean) {

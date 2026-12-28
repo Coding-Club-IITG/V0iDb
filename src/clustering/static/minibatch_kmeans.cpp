@@ -15,6 +15,7 @@ namespace vdb::clustering {
 namespace {
 
 constexpr std::size_t assignment_grain = 4096;
+constexpr double capacity_spread_fraction = 0.5;
 
 struct ChunkCentroidSums {
     // Store only centroids touched by this chunk, at most 4096. A dense K*D
@@ -84,9 +85,13 @@ Status validate_initialization(const VectorStore& vectors, const KMeansOptions& 
     if (vectors.size() == 0 || vectors.size() > std::numeric_limits<RowId>::max()) {
         return Status(StatusCode::invalid_argument, "K-means requires 1 to 2^32-1 rows");
     }
-    if (options.centroid_count == 0 || options.batch_size == 0) {
+    if (options.centroid_count == 0 || options.batch_size == 0 || options.epochs == 0) {
         return Status(StatusCode::invalid_argument,
-                      "centroid count and batch size must be positive");
+                      "centroid count, batch size and epochs must be positive");
+    }
+    if (!std::isfinite(options.capacity_weight) || options.capacity_weight < 0.0 ||
+        !(options.count_blend > 0.0 && options.count_blend <= 1.0)) {
+        return Status(StatusCode::invalid_argument, "invalid capacity weight or count blend");
     }
     if (options.seed > std::numeric_limits<std::uint32_t>::max()) {
         return Status(StatusCode::invalid_argument, "RandomState seed must fit uint32");
@@ -262,14 +267,17 @@ detail::update_minibatch_centroids(const VectorStore& vectors, std::span<const R
     }
 }
 
-StatusOr<std::vector<PostingId>> detail::assign_minibatch(const VectorStore& vectors,
-                                                          std::span<const RowId> sampled_rows,
-                                                          const KMeansResult& fitting,
-                                                          ExecutionContext& execution,
-                                                          Counters& counters) {
+StatusOr<std::vector<PostingId>>
+detail::assign_minibatch(const VectorStore& vectors, std::span<const RowId> sampled_rows,
+                         const KMeansResult& fitting, ExecutionContext& execution,
+                         Counters& counters, double capacity_weight) {
     const auto status = validate_fitting(vectors, fitting);
     if (!status.ok()) {
         return status;
+    }
+    if (!std::isfinite(capacity_weight) || capacity_weight < 0.0) {
+        return Status(StatusCode::invalid_argument,
+                      "capacity weight must be finite and nonnegative");
     }
     const auto count = fitting.cluster_counts.size();
     for (const auto row : sampled_rows) {
@@ -292,8 +300,7 @@ StatusOr<std::vector<PostingId>> detail::assign_minibatch(const VectorStore& vec
         std::vector<double> penalties(count);
         const auto target = static_cast<double>(Baseline::target_posting_size);
         for (std::size_t c = 0; c < count; ++c) {
-            penalties[c] = static_cast<double>(Baseline::capacity_weight) *
-                           ((fitting.cluster_counts[c] - target) / target);
+            penalties[c] = capacity_weight * ((fitting.cluster_counts[c] - target) / target);
         }
         const CentroidBlock centroids{fitting.centroids, count, fitting.dimension, fitting.stride};
         const auto assignment_status = execution.background.parallel_for(
@@ -434,6 +441,70 @@ StatusOr<KMeansResult> detail::initialize_minibatch_kmeans(const VectorStore& ve
     }
 }
 
+StatusOr<double> scaled_capacity_weight(const VectorStore& vectors, ExecutionContext& execution) {
+    if (const auto status = validate_initialization(vectors, {.centroid_count = 1}); !status.ok()) {
+        return status;
+    }
+    struct ChunkSums {
+        std::vector<std::uint64_t> values;
+        std::uint64_t squares = 0;
+    };
+    const auto rows = static_cast<std::size_t>(vectors.size());
+    const auto dimension = vectors.dimension();
+    try {
+        std::vector<ChunkSums> chunks(1 + (rows - 1) / assignment_grain);
+        const auto status = execution.background.parallel_for(
+            rows, assignment_grain,
+            [&](std::size_t begin, std::size_t end, std::size_t chunk_index) -> Status {
+                try {
+                    auto& chunk = chunks[chunk_index];
+                    chunk.values.assign(dimension, 0);
+                    for (auto i = begin; i < end; ++i) {
+                        const auto row = vectors.at(static_cast<RowId>(i));
+                        if (!row.ok()) {
+                            return row.status();
+                        }
+                        const auto values = row.value();
+                        if (values.size() != vectors.stride()) {
+                            return Status(StatusCode::invalid_argument,
+                                          "vector row size does not match stride");
+                        }
+                        for (std::uint32_t d = 0; d < dimension; ++d) {
+                            const std::uint64_t value = values[d];
+                            chunk.values[d] += value;
+                            chunk.squares += value * value;
+                        }
+                    }
+                    return {};
+                } catch (const std::bad_alloc&) {
+                    return Status(StatusCode::resource_exhausted,
+                                  "capacity scale allocation failed");
+                }
+            });
+        if (!status.ok()) {
+            return status;
+        }
+        std::vector<std::uint64_t> values(dimension, 0);
+        std::uint64_t squares = 0;
+        for (const auto& chunk : chunks) {
+            squares += chunk.squares;
+            for (std::uint32_t d = 0; d < dimension; ++d) {
+                values[d] += chunk.values[d];
+            }
+        }
+        const auto count = static_cast<double>(rows);
+        double spread = static_cast<double>(squares) / count;
+        for (const auto value : values) {
+            const auto mean = static_cast<double>(value) / count;
+            spread -= mean * mean;
+        }
+        return static_cast<double>(Baseline::capacity_weight) * capacity_spread_fraction *
+               std::max(spread, 0.0);
+    } catch (const std::bad_alloc&) {
+        return Status(StatusCode::resource_exhausted, "capacity scale allocation failed");
+    }
+}
+
 StatusOr<KMeansResult> fit_minibatch_kmeans(const VectorStore& vectors,
                                             const KMeansOptions& options,
                                             ExecutionContext& execution, Counters& counters) {
@@ -449,20 +520,17 @@ StatusOr<KMeansResult> fit_minibatch_kmeans(const VectorStore& vectors,
         const auto batch_rows = std::min<std::uint64_t>(options.batch_size, rows);
         const auto steps_per_epoch = 1 + (rows - 1) / batch_rows;
         const auto steps = options.max_iterations == 0
-                               ? steps_per_epoch
+                               ? steps_per_epoch * options.epochs
                                : static_cast<std::uint64_t>(options.max_iterations);
         std::vector<std::uint64_t> epoch_counts(options.centroid_count, 0);
         std::uint64_t epoch_rows = 0;
-        // Also serves as the fallback when the requested steps do not complete
-        // an epoch. Never expose estimates refreshed after the last full epoch.
-        auto last_completed_frozen_counts = fitting.cluster_counts;
         for (std::uint64_t step = 0; step < steps; ++step) {
             auto sampled = detail::sample_minibatch_rows(rows, options.batch_size, random);
             if (!sampled.ok()) {
                 return sampled.status();
             }
-            auto assignments =
-                detail::assign_minibatch(vectors, sampled.value(), fitting, execution, counters);
+            auto assignments = detail::assign_minibatch(
+                vectors, sampled.value(), fitting, execution, counters, options.capacity_weight);
             if (!assignments.ok()) {
                 return assignments.status();
             }
@@ -476,19 +544,18 @@ StatusOr<KMeansResult> fit_minibatch_kmeans(const VectorStore& vectors,
                 epoch_counts[c] += batch_counts.value()[c];
             }
             if ((step + 1) % steps_per_epoch == 0) {
-                last_completed_frozen_counts = fitting.cluster_counts;
-                if (step + 1 < steps) {
-                    for (std::size_t c = 0; c < epoch_counts.size(); ++c) {
-                        fitting.cluster_counts[c] = static_cast<double>(rows) *
-                                                    static_cast<double>(epoch_counts[c]) /
-                                                    static_cast<double>(epoch_rows);
-                    }
-                    std::fill(epoch_counts.begin(), epoch_counts.end(), 0);
-                    epoch_rows = 0;
+                for (std::size_t c = 0; c < epoch_counts.size(); ++c) {
+                    const auto observed = static_cast<double>(rows) *
+                                          static_cast<double>(epoch_counts[c]) /
+                                          static_cast<double>(epoch_rows);
+                    fitting.cluster_counts[c] =
+                        (1.0 - options.count_blend) * fitting.cluster_counts[c] +
+                        options.count_blend * observed;
                 }
+                std::fill(epoch_counts.begin(), epoch_counts.end(), 0);
+                epoch_rows = 0;
             }
         }
-        fitting.cluster_counts = std::move(last_completed_frozen_counts);
         return fitting;
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::resource_exhausted, "K-means fitting allocation failed");

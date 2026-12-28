@@ -21,6 +21,7 @@
 #include <iterator>
 #include <memory>
 #include <numeric>
+#include <random>
 #include <span>
 #include <string>
 #include <system_error>
@@ -649,6 +650,39 @@ TEST_F(StaticSegmentBuilderTest, LargeMergePreservesEveryRowAndRoutesAcrossTheHi
             EXPECT_FLOAT_EQ(found[i].distance, flat_distances[expected[i]]);
         }
     }
+}
+
+TEST_F(StaticSegmentBuilderTest, CapacityPenaltyKeepsPostingSizesBalanced) {
+    constexpr std::size_t rows = 12000;
+    options.config.dimension = 32;
+    options.config.branching_factor = 16;
+    TestVectors vectors(rows, options.config.dimension);
+    // Skewed density: values bunch near zero, so an unpenalized fit gives uneven postings.
+    std::mt19937 random(7);
+    for (auto& value : vectors.data) {
+        const auto draw = random() % 256U;
+        value = static_cast<std::uint8_t>(draw * draw / 255U);
+    }
+    const RowMetadata metadata(rows);
+    const auto built = builder.build(vectors, metadata, options, execution, counters);
+    ASSERT_TRUE(built.ok()) << built.status().message();
+    const auto read = built.value()->read();
+    ASSERT_TRUE(read.ok());
+    std::size_t largest = 0;
+    double squares = 0;
+    const auto postings = read.value()->posting_count();
+    for (PostingId p = 0; p < postings; ++p) {
+        const auto size = read.value()->posting(p).value().owned.size();
+        largest = std::max(largest, size);
+        squares += static_cast<double>(size) * static_cast<double>(size);
+    }
+    const auto mean = static_cast<double>(rows) / static_cast<double>(postings);
+    const auto variation = std::sqrt(squares / static_cast<double>(postings) - mean * mean) / mean;
+    EXPECT_GT(counters.assign.boundary_misses, 0U); // The penalty moved some owners.
+    EXPECT_LE(largest, Baseline::split_threshold);
+    EXPECT_LT(variation, 0.25);
+    RecordProperty("largest", std::to_string(largest));
+    RecordProperty("variation", std::to_string(variation));
 }
 
 TEST(StaticPipelineTest, RoutingOverlapUsesSecondNearestParentWithSquaredTolerance) {
