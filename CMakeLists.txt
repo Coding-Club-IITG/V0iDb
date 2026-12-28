@@ -93,6 +93,8 @@ if(VDB_VECTORISATION_REPORT)
 endif()
 
 add_subdirectory(src/internals)
+add_subdirectory(src/routing)
+add_subdirectory(src/clustering/static)
 add_subdirectory(src/clustering/inplace)
 add_subdirectory(src/lsm)
 

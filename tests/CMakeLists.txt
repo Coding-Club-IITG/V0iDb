@@ -376,3 +376,56 @@ target_link_libraries(vdb_lsm_inplace_integration_tests
         GTest::gtest_main
 )
 gtest_discover_tests(vdb_lsm_inplace_integration_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
+# Isolated fitting tests: these substitutes are never linked into production.
+find_package(Threads REQUIRED)
+add_library(vdb_clustering_test_support STATIC support/static_clustering_test_support.cpp)
+target_include_directories(vdb_clustering_test_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/support)
+target_link_libraries(vdb_clustering_test_support
+    PUBLIC vdb_contracts vdb_sanitizers Threads::Threads
+    PRIVATE vdb_build_options)
+add_executable(vdb_static_clustering_tests unit/static/minibatch_kmeans_test.cpp)
+target_link_libraries(vdb_static_clustering_tests PRIVATE
+    vdb_static_clustering vdb_clustering_test_support vdb_build_options GTest::gtest_main)
+gtest_discover_tests(vdb_static_clustering_tests
+    DISCOVERY_MODE PRE_TEST PROPERTIES LABELS "unit;static_clustering")
+
+add_executable(vdb_static_clustering_oracle differential/minibatch_kmeans_oracle.cpp)
+target_link_libraries(vdb_static_clustering_oracle PRIVATE
+    vdb_static_clustering vdb_clustering_test_support vdb_build_options GTest::gtest_main)
+gtest_discover_tests(vdb_static_clustering_oracle
+    DISCOVERY_MODE PRE_TEST PROPERTIES LABELS "differential;static_clustering")
+
+add_executable(vdb_routing_tests unit/routing/routing_test.cpp)
+target_link_libraries(vdb_routing_tests PRIVATE
+    vdb::routing vdb_build_options GTest::gtest_main)
+gtest_discover_tests(vdb_routing_tests
+    DISCOVERY_MODE PRE_TEST PROPERTIES LABELS "unit;routing")
+
+add_executable(vdb_routing_oracle differential/routing_oracle.cpp)
+target_link_libraries(vdb_routing_oracle PRIVATE
+    vdb::routing vdb_build_options Threads::Threads GTest::gtest_main)
+gtest_discover_tests(vdb_routing_oracle
+    DISCOVERY_MODE PRE_TEST PROPERTIES LABELS "differential;routing")
+
+add_executable(vdb_static_assign_tests unit/static/assign_test.cpp)
+target_include_directories(vdb_static_assign_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support)
+target_link_libraries(vdb_static_assign_tests PRIVATE
+    vdb::static_assign vdb_build_options Threads::Threads GTest::gtest_main)
+gtest_discover_tests(vdb_static_assign_tests
+    DISCOVERY_MODE PRE_TEST PROPERTIES LABELS "unit;static_clustering;static_assign")
+
+add_executable(vdb_static_assign_oracle differential/assign_oracle.cpp)
+target_include_directories(vdb_static_assign_oracle PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support)
+target_link_libraries(vdb_static_assign_oracle PRIVATE
+    vdb::static_assign vdb_build_options Threads::Threads GTest::gtest_main)
+gtest_discover_tests(vdb_static_assign_oracle
+    DISCOVERY_MODE PRE_TEST PROPERTIES LABELS "differential;static_clustering;static_assign")
+
+add_executable(vdb_static_pipeline_tests unit/static/static_pipeline_test.cpp)
+target_include_directories(vdb_static_pipeline_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support)
+target_link_libraries(vdb_static_pipeline_tests PRIVATE
+    vdb::static_clustering vdb::static_assign vdb::static_builder vdb::formats vdb_build_options
+    Threads::Threads GTest::gtest_main)
+gtest_discover_tests(vdb_static_pipeline_tests
+    DISCOVERY_MODE PRE_TEST PROPERTIES LABELS "unit;static_clustering;static_assign")
