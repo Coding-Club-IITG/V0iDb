@@ -44,6 +44,21 @@
       }
     },
     {
+      "name": "macos-clang",
+      "inherits": "base",
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "/usr/bin/clang",
+        "CMAKE_CXX_COMPILER": "/usr/bin/clang++",
+        "CMAKE_BUILD_TYPE": "Debug"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
+    },
+    {
       "name": "windows-msvc",
       "inherits": "base",
       "architecture": "x64",
@@ -108,6 +123,10 @@
       "configurePreset": "linux-clang"
     },
     {
+      "name": "macos-clang",
+      "configurePreset": "macos-clang"
+    },
+    {
       "name": "windows-msvc",
       "configurePreset": "windows-msvc",
       "configuration": "Debug"
@@ -147,6 +166,16 @@
     {
       "name": "linux-clang",
       "configurePreset": "linux-clang",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "macos-clang",
+      "configurePreset": "macos-clang",
       "output": {
         "outputOnFailure": true
       },

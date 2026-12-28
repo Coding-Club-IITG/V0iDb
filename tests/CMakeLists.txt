@@ -38,6 +38,25 @@ target_compile_definitions(vdb_foundation_oracle PRIVATE
     VDB_FOUNDATION_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/foundation.vdbfixture")
 gtest_discover_tests(vdb_foundation_oracle DISCOVERY_MODE PRE_TEST PROPERTIES LABELS differential)
 
+find_package(Threads REQUIRED)
+add_executable(vdb_inplace_tests
+    unit/inplace/finalize_test.cpp
+    unit/inplace/split_repair_test.cpp
+    unit/inplace/support/inplace_support.cpp)
+if(VDB_INPLACE_INSERT_MODULES)
+    target_sources(vdb_inplace_tests PRIVATE
+        unit/inplace/insert_test.cpp
+        unit/inplace/mutable_segment_test.cpp)
+endif()
+target_include_directories(vdb_inplace_tests PRIVATE unit/inplace)
+target_link_libraries(vdb_inplace_tests PRIVATE vdb_inplace vdb::formats vdb_build_options
+    Threads::Threads GTest::gtest_main)
+if(TARGET vdb::routing)
+    target_link_libraries(vdb_inplace_tests PRIVATE vdb::routing)
+    target_compile_definitions(vdb_inplace_tests PRIVATE VDB_INPLACE_CHECK_ROUTING)
+endif()
+gtest_discover_tests(vdb_inplace_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS "unit;differential")
+
 add_executable(vdb_internals_tests
     unit/internals/storage_platform_test.cpp
 )
@@ -70,6 +89,8 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/python/gen_fixtures.py" --check)
     add_test(NAME vector_store_fixture_reproducibility
         COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/python/gen_vector_store_fixture.py" --check)
+    add_test(NAME lsm_fixture_reproducibility
+        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/python/gen_lsm_fixtures.py" --check)
 endif()
 
 # Unit tests for the FixedArena allocator
@@ -206,6 +227,155 @@ target_link_libraries(vdb_kernels_tests
         GTest::gtest_main
 )
 gtest_discover_tests(vdb_kernels_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
+add_executable(vdb_cascade_tests unit/lsm/cascade_test.cpp)
+target_link_libraries(vdb_cascade_tests
+    PRIVATE
+        vdb::lsm
+        vdb_build_options
+        vdb_sanitizers
+        GTest::gtest_main
+)
+gtest_discover_tests(vdb_cascade_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS "unit;differential")
+
+add_executable(vdb_query_plan_tests unit/lsm/query_plan_test.cpp)
+target_link_libraries(vdb_query_plan_tests
+    PRIVATE
+        vdb::lsm
+        vdb_build_options
+        vdb_sanitizers
+        GTest::gtest_main
+)
+gtest_discover_tests(vdb_query_plan_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
+add_executable(vdb_lsm_test_doubles_tests unit/lsm/lsm_test_doubles_test.cpp)
+target_link_libraries(vdb_lsm_test_doubles_tests
+    PRIVATE
+        vdb::lsm
+        vdb_build_options
+        vdb_sanitizers
+        Threads::Threads
+        GTest::gtest_main
+)
+gtest_discover_tests(vdb_lsm_test_doubles_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
+add_executable(vdb_lsm_manifest_tests unit/lsm/manifest_test.cpp)
+target_include_directories(vdb_lsm_manifest_tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/tests/unit/lsm
+)
+target_link_libraries(vdb_lsm_manifest_tests
+    PRIVATE
+        vdb::lsm
+        vdb::formats
+        vdb_build_options
+        vdb_sanitizers
+        Threads::Threads
+        GTest::gtest_main
+)
+gtest_discover_tests(vdb_lsm_manifest_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
+add_executable(vdb_lsm_merge_tests unit/lsm/merge_test.cpp)
+target_include_directories(vdb_lsm_merge_tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/tests/unit/lsm
+)
+target_link_libraries(vdb_lsm_merge_tests
+    PRIVATE
+        vdb::lsm
+        vdb::formats
+        vdb_build_options
+        vdb_sanitizers
+        Threads::Threads
+        GTest::gtest_main
+)
+gtest_discover_tests(vdb_lsm_merge_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
+add_executable(vdb_lsm_recovery_vacuum_tests unit/lsm/recovery_vacuum_test.cpp)
+target_include_directories(vdb_lsm_recovery_vacuum_tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/tests/unit/lsm
+)
+target_link_libraries(vdb_lsm_recovery_vacuum_tests
+    PRIVATE
+        vdb::lsm
+        vdb::formats
+        vdb_build_options
+        vdb_sanitizers
+        Threads::Threads
+        GTest::gtest_main
+)
+gtest_discover_tests(vdb_lsm_recovery_vacuum_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
+add_executable(vdb_lsm_index_tests
+    unit/lsm/lsm_index_test.cpp
+    unit/lsm/lsm_tombstone_integration_test.cpp
+)
+target_link_libraries(vdb_lsm_index_tests
+    PRIVATE
+        vdb::lsm
+        vdb_build_options
+        vdb_sanitizers
+        Threads::Threads
+        GTest::gtest_main
+)
+gtest_discover_tests(vdb_lsm_index_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
+add_executable(vdb_tombstone_tests unit/lsm/tombstones_test.cpp)
+target_include_directories(vdb_tombstone_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(vdb_tombstone_tests
+    PRIVATE
+        vdb::lsm
+        vdb_build_options
+        vdb_sanitizers
+        Threads::Threads
+        vdb::internals
+        GTest::gtest_main
+)
+gtest_discover_tests(vdb_tombstone_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
+add_executable(vdb_lsm_segment_read_test unit/lsm/lsm_segment_read_test.cpp)
+target_link_libraries(vdb_lsm_segment_read_test
+    PRIVATE
+        vdb::formats
+        vdb_build_options
+        vdb_sanitizers
+        GTest::gtest_main
+)
+target_compile_definitions(vdb_lsm_segment_read_test PRIVATE
+    VDB_VECTOR_STORE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/vector_store")
+gtest_discover_tests(vdb_lsm_segment_read_test DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
+
+add_executable(vdb_lsm_oracle differential/lsm_oracle.cpp)
+target_include_directories(vdb_lsm_oracle PRIVATE unit/lsm)
+target_link_libraries(vdb_lsm_oracle
+    PRIVATE
+        vdb::lsm
+        vdb_build_options
+        vdb_sanitizers
+        Threads::Threads
+        GTest::gtest_main
+)
+target_compile_definitions(vdb_lsm_oracle PRIVATE
+    VDB_LSM_ORACLE_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/lsm_oracle.vdbfixture")
+gtest_discover_tests(vdb_lsm_oracle DISCOVERY_MODE PRE_TEST PROPERTIES LABELS differential)
+
+add_executable(vdb_lsm_inplace_integration_tests unit/lsm/lsm_inplace_integration_test.cpp)
+target_include_directories(vdb_lsm_inplace_integration_tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/tests/unit/lsm
+)
+target_link_libraries(vdb_lsm_inplace_integration_tests
+    PRIVATE
+        vdb::lsm
+        vdb::inplace
+        vdb::formats
+        vdb_build_options
+        vdb_sanitizers
+        Threads::Threads
+        GTest::gtest_main
+)
+gtest_discover_tests(vdb_lsm_inplace_integration_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS unit)
 
 # Isolated fitting tests: these substitutes are never linked into production.
 find_package(Threads REQUIRED)
